@@ -3,7 +3,8 @@ import { reactive, ref, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { testConnection } from '../reader/webdav.js'
 
 const props = defineProps({
-  config: { type: Object, required: true }
+  config: { type: Object, required: true },
+  syncRunning: Boolean
 })
 const emit = defineEmits(['save', 'close'])
 
@@ -230,10 +231,11 @@ function save() {
             取消
           </button>
           <button
-            class="rounded-lg bg-violet-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-violet-700"
+            class="rounded-lg bg-violet-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-violet-700 disabled:opacity-50"
+            :disabled="syncRunning"
             @click="save"
           >
-            保存
+            {{ syncRunning ? '同步中，暂不可保存' : '保存' }}
           </button>
         </div>
       </div>

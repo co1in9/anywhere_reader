@@ -11,6 +11,7 @@ import {
 } from 'vue'
 import ePub from 'epubjs'
 import ConfirmDialog from './ConfirmDialog.vue'
+import OfflineSyncNotice from './OfflineSyncNotice.vue'
 import { getLocations, putLocations } from '../reader/db.js'
 import { notify, errorText } from '../reader/feedback.js'
 import { THEMES, THEME_KEYS } from '../reader/themes.js'
@@ -33,12 +34,13 @@ import {
 const props = defineProps({
   // A library record: { id, name, title, author, blob }
   book: { type: Object, required: true },
+  connection: { type: Object, required: true },
   sync: {
     type: Object,
     default: () => ({ running: false, error: '', message: '' })
   }
 })
-const emit = defineEmits(['close', 'meta', 'progress', 'sync'])
+const emit = defineEmits(['close', 'meta', 'progress', 'sync', 'recover-sync'])
 
 const viewer = ref(null)
 const book = shallowRef(null)
@@ -923,8 +925,13 @@ watch(
       </button>
     </header>
 
+    <OfflineSyncNotice
+      :connection="connection"
+      :busy="sync.running"
+      @recover="emit('recover-sync')"
+    />
     <div
-      v-if="sync.error"
+      v-if="connection.status === 'online' && sync.error"
       role="status"
       class="flex items-center gap-2 bg-red-50 px-3 py-2 text-xs text-red-700"
     >

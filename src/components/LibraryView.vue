@@ -3,11 +3,13 @@ import { ref, computed, onBeforeUnmount } from 'vue'
 import { notify, errorText } from '../reader/feedback.js'
 import { canInstall, promptInstall, isNativeApp } from '../reader/pwa.js'
 import logoUrl from '../assets/logo.png'
+import OfflineSyncNotice from './OfflineSyncNotice.vue'
 
 const props = defineProps({
   books: { type: Array, default: () => [] },
   progress: { type: Object, default: () => ({}) },
   webdavConfigured: { type: Boolean, default: false },
+  connection: { type: Object, required: true },
   sync: {
     type: Object,
     default: () => ({ running: false, message: '', error: '' })
@@ -22,6 +24,7 @@ const emit = defineEmits([
   'open',
   'delete',
   'sync',
+  'recover-sync',
   'settings',
   'backup',
   'restore',
@@ -237,7 +240,7 @@ onBeforeUnmount(() => {
 
       <button
         class="flex items-center gap-1.5 rounded-lg border border-zinc-200 px-3 py-1.5 text-sm font-medium transition-colors hover:bg-zinc-100 disabled:opacity-50"
-        :disabled="!webdavConfigured || sync.running"
+        :disabled="connection.status !== 'online' || sync.running"
         :title="webdavConfigured ? '与 WebDAV 同步' : '请先配置 WebDAV'"
         @click="emit('sync')"
       >
@@ -285,8 +288,14 @@ onBeforeUnmount(() => {
     </header>
 
     <div class="mx-auto max-w-6xl px-4 pt-4">
+      <OfflineSyncNotice
+        :connection="connection"
+        :busy="sync.running"
+        class="mb-3 rounded-lg"
+        @recover="emit('recover-sync')"
+      />
       <div
-        v-if="sync.message || sync.error"
+        v-if="connection.status === 'online' && (sync.message || sync.error)"
         role="status"
         class="mb-3 flex items-center gap-2 rounded-lg bg-white p-3 text-sm"
         :class="sync.error ? 'text-red-700' : 'text-zinc-600'"

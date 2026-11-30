@@ -29,6 +29,8 @@ import {
   saveWebDAVConfig
 } from './reader/storage.js'
 import { syncAll, pushProgress } from './reader/sync.js'
+import { testConnection } from './reader/webdav.js'
+import { createWebDAVConnection } from './reader/webdav-connection.js'
 import {
   onLaunchFiles,
   updateReady,
@@ -60,6 +62,8 @@ async function safely(fn) {
 
 const webdav = reactive(loadWebDAVConfig())
 const sync = reactive({ running: false, message: '', error: '' })
+const connection = reactive({ status: 'unconfigured', error: '' })
+const webdavConnection = createWebDAVConnection(connection, testConnection)
 
 async function refreshLibrary() {
   books.value = await listBooks({ includeRemoved: true })
@@ -123,13 +127,22 @@ function webdavReady() {
   return !!webdav.url
 }
 
+async function checkWebDAV() {
+  clearTimeout(progressTimer)
+  sync.message = ''
+  sync.error = ''
+  if ((await webdavConnection.configure(webdav)) && webdav.autoSync) doSync()
+}
+
+async function recoverSync() {
+  if (!sync.running && (await webdavConnection.recover())) await doSync()
+}
+
 onMounted(async () => {
+  checkWebDAV()
   onLaunchFiles(handleUpload)
   await safely(refreshLibrary)
   loadMissingCovers().catch(report)
-  if (webdavReady() && webdav.autoSync) {
-    doSync()
-  }
 })
 
 function handleUpload(files) {
@@ -263,7 +276,7 @@ async function onMeta({ id, title, author }) {
 
 let progressTimer = null
 function onProgress() {
-  if (!webdavReady() || !webdav.autoSync) return
+  if (connection.status !== 'online' || !webdav.autoSync) return
   clearTimeout(progressTimer)
   progressTimer = setTimeout(() => {
     flushProgress()
@@ -272,7 +285,7 @@ function onProgress() {
 
 async function flushProgress() {
   clearTimeout(progressTimer)
-  if (!webdavReady() || !webdav.autoSync || sync.running) return
+  if (connection.status !== 'online' || !webdav.autoSync || sync.running) return
   sync.running = true
   sync.error = ''
   sync.message = '保存云端进度…'
@@ -311,18 +324,16 @@ onMounted(() => {
       .then((remove) => (removeBackHandler = remove))
       .catch(report)
   document.addEventListener('visibilitychange', onVisibility)
-  window.addEventListener('online', doSync)
   window.addEventListener('storage', onStorage)
 })
 onBeforeUnmount(() => {
   removeBackHandler?.()
   clearTimeout(progressTimer)
   document.removeEventListener('visibilitychange', onVisibility)
-  window.removeEventListener('online', doSync)
   window.removeEventListener('storage', onStorage)
 })
 async function doSync() {
-  if (sync.running || !webdavReady()) return
+  if (sync.running || connection.status !== 'online') return
   sync.running = true
   sync.error = ''
   sync.message = '开始同步…'
@@ -348,10 +359,14 @@ async function updateApp() {
   await applyUpdate()
 }
 function saveSettings(cfg) {
-  if (!saveWebDAVConfig(cfg)) return
+  if (sync.running || !saveWebDAVConfig(cfg)) return
+  const connectionChanged = ['url', 'username', 'password', 'baseDir'].some(
+    (key) => webdav[key] !== cfg[key]
+  )
   Object.assign(webdav, cfg)
   showSettings.value = false
-  if (webdavReady() && webdav.autoSync) doSync()
+  if (connectionChanged) checkWebDAV()
+  else if (webdav.autoSync) doSync()
 }
 </script>
 
@@ -365,7 +380,9 @@ function saveSettings(cfg) {
       @meta="onMeta"
       @progress="onProgress"
       :sync="sync"
+      :connection="connection"
       @sync="doSync"
+      @recover-sync="recoverSync"
     />
     <LibraryView
       v-else
@@ -373,6 +390,7 @@ function saveSettings(cfg) {
       :progress="progress"
       :webdav-configured="webdavReady()"
       :sync="sync"
+      :connection="connection"
       :transfer="transfer"
       @backup="backup"
       @restore="restoreBackup"
@@ -384,12 +402,14 @@ function saveSettings(cfg) {
       @open="openBookById"
       @delete="(id) => (removing = books.find((b) => b.id === id))"
       @sync="doSync"
+      @recover-sync="recoverSync"
       @settings="showSettings = true"
     />
 
     <SettingsModal
       v-if="showSettings"
       :config="webdav"
+      :sync-running="sync.running"
       @save="saveSettings"
       @close="showSettings = false"
     />
