@@ -76,7 +76,7 @@ export async function testConnection(cfg) {
     return {
       ok: false,
       status: 0,
-      message: '无法连接（可能是地址错误或 CORS 未开启）'
+      message: '无法连接'
     }
   }
 }

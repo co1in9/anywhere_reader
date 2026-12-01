@@ -1,3 +1,12 @@
+<script>
+import { Capacitor, registerPlugin } from '@capacitor/core'
+
+const volumeKeys =
+  Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('VolumeKeys')
+    ? registerPlugin('VolumeKeys')
+    : null
+</script>
+
 <script setup>
 import {
   ref,
@@ -414,6 +423,43 @@ function prev(event) {
   rendition.value?.prev()?.catch((e) => notify('翻页失败：' + errorText(e)))
 }
 
+const volumeKeyListenerReady = ref(false)
+let volumeKeyListener
+let readerClosing = false
+const volumeKeysEnabled = computed(
+  () =>
+    volumeKeyListenerReady.value &&
+    !!rendition.value &&
+    !loading.value &&
+    !errorMsg.value &&
+    !externalLink.value &&
+    !settingsOpen.value &&
+    !bookmarkOpen.value &&
+    !searchOpen.value &&
+    !(tocOpen.value && mobile.value)
+)
+
+watch(
+  volumeKeysEnabled,
+  (enabled) => volumeKeys.setEnabled({ enabled }).catch(console.error),
+  { flush: 'sync' }
+)
+
+async function listenForVolumeKeys() {
+  if (!volumeKeys) return
+  const listener = await volumeKeys.addListener('pageTurn', ({ direction }) => {
+    if (!volumeKeysEnabled.value) return
+    if (direction === 'prev') prev()
+    else if (direction === 'next') next()
+  })
+  if (readerClosing) {
+    await listener.remove()
+    return
+  }
+  volumeKeyListener = listener
+  volumeKeyListenerReady.value = true
+}
+
 // Android Back: close the topmost overlay; returns false when nothing was open.
 function back() {
   if (externalLink.value) externalLink.value = ''
@@ -644,10 +690,14 @@ watch([activeIndex, tocOpen], () => {
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   media.addEventListener('change', onViewport)
+  listenForVolumeKeys().catch(console.error)
   nextTick(setup)
 })
 
 onBeforeUnmount(() => {
+  readerClosing = true
+  volumeKeyListenerReady.value = false
+  volumeKeyListener?.remove().catch(console.error)
   session++
   searchSession++
   cancelAnimationFrame(resizeFrame)
@@ -665,6 +715,7 @@ onBeforeUnmount(() => {
 watch(
   () => props.book.id,
   () => {
+    loading.value = true
     session++
     searchSession++
     resizeObserver?.disconnect()
