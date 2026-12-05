@@ -253,6 +253,7 @@ async function restoreBackup(file) {
 }
 
 function closeBook() {
+  checkpointReaderProgress()
   flushProgress()
   currentBook.value = null
   safely(refreshLibrary)
@@ -303,8 +304,13 @@ async function flushProgress() {
 function onStorage() {
   safely(refreshLibrary)
 }
+function checkpointReaderProgress() {
+  reader.value?.checkpointProgress()
+}
 function onVisibility() {
-  if (document.visibilityState === 'hidden') flushProgress()
+  if (document.visibilityState !== 'hidden') return
+  checkpointReaderProgress()
+  flushProgress()
 }
 // Android Back: dismiss dialogs, then leave the reader; exit only from the shelf.
 function onBack() {
@@ -324,12 +330,14 @@ onMounted(() => {
       .then((remove) => (removeBackHandler = remove))
       .catch(report)
   document.addEventListener('visibilitychange', onVisibility)
+  window.addEventListener('pagehide', checkpointReaderProgress)
   window.addEventListener('storage', onStorage)
 })
 onBeforeUnmount(() => {
   removeBackHandler?.()
   clearTimeout(progressTimer)
   document.removeEventListener('visibilitychange', onVisibility)
+  window.removeEventListener('pagehide', checkpointReaderProgress)
   window.removeEventListener('storage', onStorage)
 })
 async function doSync() {

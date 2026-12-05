@@ -1,0 +1,233 @@
+// Start Vite first, then run: node tests/browser-reading-progress.mjs http://localhost:5173
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+
+const url = new URL('/tests/browser.html', process.argv[2] || 'http://localhost:5173')
+const profile = await mkdtemp(join(process.env.TMPDIR || tmpdir(), 'reader-test-'))
+const chrome = spawn(process.env.CHROMIUM || 'chromium', [
+  '--headless=new', '--disable-gpu', '--remote-debugging-port=0',
+  `--user-data-dir=${profile}`, 'about:blank'
+], { stdio: ['ignore', 'ignore', 'pipe'] })
+const closed = once(chrome, 'close')
+let socket
+
+try {
+  let port
+  for await (const chunk of chrome.stderr) {
+    port = chunk.toString().match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/)?.[1]
+    if (port) break
+  }
+  assert.ok(port, 'Chromium did not open a DevTools port')
+  const [tab] = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
+  socket = new WebSocket(tab.webSocketDebuggerUrl)
+  await once(socket, 'open')
+
+  let id = 0
+  function send(method, params = {}) {
+    return new Promise((resolve, reject) => {
+      const request = ++id
+      function receive(event) {
+        const reply = JSON.parse(event.data)
+        if (reply.id !== request) return
+        socket.removeEventListener('message', receive)
+        if (reply.error) reject(new Error(reply.error.message))
+        else resolve(reply.result)
+      }
+      socket.addEventListener('message', receive)
+      socket.send(JSON.stringify({ id: request, method, params }))
+    })
+  }
+  async function evaluate(expression) {
+    const reply = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+    assert.ok(!reply.exceptionDetails, reply.exceptionDetails?.exception?.description)
+    return reply.result.value
+  }
+  async function until(expression) {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (await evaluate(expression)) return
+      await delay(50)
+    }
+    assert.fail(`Timed out waiting for ${expression}`)
+  }
+
+  const shelf = 'document.querySelector(\'[aria-label^="阅读 "]\')'
+  const next = 'document.querySelector(\'[title="下一页"]\')'
+  const close = 'document.querySelector(\'[title="关闭书籍"]\')'
+  const saved = 'Object.values(JSON.parse(localStorage.getItem("anywhere-reader:progress") || "{}"))[0]'
+  const offset = 'document.querySelector(".epub-container")?.scrollLeft'
+  const hidden = `Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    delete document.visibilityState`
+  const pagehide = 'window.dispatchEvent(new Event("pagehide"))'
+  const exitPaths = [
+    ['return to shelf', `${close}.click()`],
+    ['document hidden', hidden],
+    ['pagehide', pagehide]
+  ]
+
+  await send('Emulation.setDeviceMetricsOverride', { width: 780, height: 493, deviceScaleFactor: 1, mobile: false })
+  await send('Page.navigate', { url: url.href })
+  await until(`!!${shelf}`)
+  // Load the lazy reader chunk once, then exercise navigation without a network.
+  await evaluate(`${shelf}.click()`)
+  await until(`!!${next} && !!(${saved})?.cfi`)
+  await evaluate(`${close}.click()`)
+  await until(`!!${shelf}`)
+  await send('Network.enable')
+  await send('Network.emulateNetworkConditions', {
+    offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1
+  })
+  assert.equal(await evaluate('navigator.onLine'), false)
+  await evaluate(`
+    window.realFrame = window.requestAnimationFrame;
+    window.requestAnimationFrame = callback => {
+      // Leave the actual page turn and rendering active; hold only epub.js's
+      // deferred relocation report to simulate leaving before the next frame.
+      if (window.holdRelocation && callback.name === 'bound reportedLocationAfterRAF') {
+        window.relocationHeld = true;
+        return 0;
+      }
+      return window.realFrame(callback);
+    };
+  `)
+
+  for (const [name, leave] of exitPaths) {
+    await evaluate(`localStorage.removeItem('anywhere-reader:progress'); ${shelf}.click()`)
+    await until(`!!${next} && !!(${saved})?.cfi`)
+    // Let the viewer's initial ResizeObserver/reflow finish before turning.
+    await evaluate(`(async () => {
+      for (let i = 0; i < 6; i++) await new Promise(window.realFrame);
+    })()`)
+    const previous = await evaluate(saved)
+    const previousOffset = await evaluate(offset)
+    await evaluate(`window.holdRelocation = true; window.relocationHeld = false; ${next}.click()`)
+    await until(`window.relocationHeld && ${offset} > ${previousOffset}`).catch(async (error) => {
+      error.message += ': ' + JSON.stringify(await evaluate(`({
+        held: window.relocationHeld, before: ${previousOffset}, offset: ${offset},
+        width: document.querySelector('.epub-container')?.scrollWidth,
+        chapter: document.querySelector('iframe')?.contentDocument?.title
+      })`))
+      throw error
+    })
+    const displayedOffset = await evaluate(offset)
+    assert.deepEqual(await evaluate(saved), previous, 'relocation has not saved yet')
+    if (name === 'pagehide') {
+      // epub.js lays out a chapter before showing its iframe; a location can
+      // already be available while that frame still has visibility: hidden.
+      await evaluate(`document.querySelector('.epub-container iframe').style.visibility = 'hidden'; ${pagehide}`)
+      assert.deepEqual(await evaluate(saved), previous, 'a laid-out but hidden page must not replace progress')
+      await evaluate(`document.querySelector('.epub-container iframe').style.visibility = 'visible'`)
+    }
+    await evaluate(leave)
+    const checkpoint = await evaluate(saved)
+    assert.notEqual(checkpoint.cfi, previous.cfi, `${name} must save the newly displayed page`)
+    await evaluate(`${hidden}; ${pagehide}`)
+    assert.deepEqual(await evaluate(saved), checkpoint, 'unchanged position must not advance the timestamp')
+    await evaluate(`window.holdRelocation = false; ${close}?.click()`)
+    await until(`!!${shelf}`)
+    await evaluate(`${shelf}.click()`)
+    await until(`!!${next} && ${offset} === ${displayedOffset}`)
+    await evaluate(`${close}.click()`)
+    await until(`!!${shelf}`)
+    console.log(`PASS: ${name} preserves the displayed page offline`)
+  }
+
+  await evaluate(`${shelf}.click()`)
+  await until(`!!${next} && ${offset} > 0`)
+  await evaluate(`(async () => {
+    for (let i = 0; i < 6; i++) await new Promise(window.realFrame);
+    window.holdRelocation = true;
+  })()`)
+  const synced = await evaluate(`(() => {
+    const key = 'anywhere-reader:progress';
+    const map = JSON.parse(localStorage.getItem(key));
+    const [id, current] = Object.entries(map)[0];
+    const newer = { ...current, cfi: 'epubcfi(/6/4!/4/2/1:0)', updatedAt: current.updatedAt + 1 };
+    localStorage.setItem(key, JSON.stringify({ ...map, [id]: newer }));
+    return newer;
+  })()`)
+  await evaluate(`${hidden}; ${pagehide}; ${close}.click()`)
+  await until(`!!${shelf}`)
+  assert.deepEqual(await evaluate(saved), synced, 'leaving an unchanged page must not overwrite newly synced progress')
+  await evaluate('window.holdRelocation = false')
+  console.log('PASS: an unchanged reader does not overwrite newer synced progress')
+
+  const previous = await evaluate(saved)
+  await evaluate(`
+    window.readBook = Blob.prototype.arrayBuffer;
+    Blob.prototype.arrayBuffer = () => new Promise(() => {});
+    ${shelf}.click();
+  `)
+  await until(`!!${close}`)
+  await evaluate(`${hidden}; ${pagehide}`)
+  assert.deepEqual(await evaluate(saved), previous, 'opening a book must not overwrite its saved position')
+  await evaluate(`${close}.click(); Blob.prototype.arrayBuffer = window.readBook`)
+  await until(`!!${shelf}`)
+  await evaluate(`localStorage.removeItem('anywhere-reader:progress'); ${hidden}; ${pagehide}`)
+  assert.equal(await evaluate(saved), undefined, 'the shelf must not recreate stale progress')
+  console.log('PASS: no stale checkpoint while loading or on the shelf')
+
+  await evaluate(`${shelf}.click()`)
+  await until(`!!${next} && !!document.querySelector('.epub-container iframe')`)
+  const settings = 'document.querySelector(\'[title="阅读设置"]\')'
+  const fontIncrease = 'Array.from(document.querySelectorAll("button")).find(button => button.textContent.trim() === "A+")'
+  await evaluate(`${settings}.click()`)
+  await until(`!!(${fontIncrease})`)
+  await evaluate(`(${fontIncrease}).click()`)
+  assert.equal(await evaluate(`!!(${fontIncrease})`), true, 'clicking inside should keep settings open')
+  const point = await evaluate(`(() => {
+    const rect = document.querySelector('.epub-container iframe').getBoundingClientRect();
+    return { x: Math.round(rect.left + 40), y: Math.round(rect.top + 80) };
+  })()`)
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point })
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point })
+  assert.equal(await evaluate(`!!(${fontIncrease})`), false, 'clicking the book should dismiss reading settings')
+  await evaluate(`${close}.click()`)
+  await until(`!!${shelf}`)
+  console.log('PASS: reading settings dismiss on a click outside the panel')
+
+  const offline = 'document.querySelector(\'button[aria-label="离线模式，恢复同步"]\')'
+  const webdav = 'document.querySelector(\'[title="WebDAV 设置"]\')'
+  await evaluate(`${webdav}.click()`)
+  await until(`!!document.querySelector('[role="dialog"] input[type="url"]')`)
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, x: 10, y: 10 })
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, x: 10, y: 10 })
+  await until(`!document.querySelector('[role="dialog"]')`)
+  await evaluate(`${webdav}.click()`)
+  await evaluate(`(() => {
+    const dialog = document.querySelector('[role="dialog"]');
+    const input = dialog.querySelector('input[type="url"]');
+    input.value = 'https://dav.invalid/';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    Array.from(dialog.querySelectorAll('button')).find(button => button.textContent.trim() === '保存').click();
+  })()`)
+  await until(`!!${offline}`)
+  assert.equal(await evaluate(`${offline}.closest('header')?.contains(${webdav})`), true)
+  assert.equal(await evaluate(`!!document.querySelector('[title="与 WebDAV 同步"]')`), false)
+  await evaluate(`${shelf}.click()`)
+  await until(`${offline}?.closest('[role="status"]')?.textContent.includes('本地已保存')`)
+  assert.equal(await evaluate(`!!Array.from(document.querySelectorAll('[role="status"]')).find(element => element.textContent.includes('离线模式'))`), false)
+  await evaluate(`
+    window.retryRequests = 0;
+    const originalFetch = window.fetch;
+    window.fetch = (...args) => {
+      if (String(args[0]).startsWith('https://dav.invalid/')) window.retryRequests++;
+      return originalFetch(...args);
+    };
+    ${offline}.click();
+  `)
+  await until(`window.retryRequests > 0 && !!${offline}`)
+  await send('Emulation.setDeviceMetricsOverride', { width: 360, height: 740, deviceScaleFactor: 1, mobile: false })
+  assert.ok(await evaluate(`${offline}.closest('[role="status"]').getBoundingClientRect().height <= 26`))
+  console.log('PASS: offline recovery is available in existing controls without a banner')
+} finally {
+  socket?.close()
+  chrome.kill()
+  await closed
+  await rm(profile, { recursive: true, force: true })
+}

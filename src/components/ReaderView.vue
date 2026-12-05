@@ -20,7 +20,7 @@ import {
 } from 'vue'
 import ePub from 'epubjs'
 import ConfirmDialog from './ConfirmDialog.vue'
-import OfflineSyncNotice from './OfflineSyncNotice.vue'
+import OfflineSyncButton from './OfflineSyncButton.vue'
 import { getLocations, putLocations } from '../reader/db.js'
 import { notify, errorText } from '../reader/feedback.js'
 import { THEMES, THEME_KEYS } from '../reader/themes.js'
@@ -78,6 +78,7 @@ let searchSession = 0
 let touchStart = null
 let lastSwipeAt = 0
 const savedState = ref('等待保存')
+let lastSavedCfi = ''
 let reflowQueue = Promise.resolve()
 const INDEX_VERSION = 'epubjs-0.3.93-1650-v1'
 const media = window.matchMedia('(max-width: 639px)')
@@ -469,7 +470,7 @@ function back() {
   else return false
   return true
 }
-defineExpose({ back })
+defineExpose({ back, checkpointProgress })
 
 function onKeydown(e) {
   if (e.key === 'Escape') {
@@ -536,6 +537,7 @@ async function setup() {
       })
 
     const saved = loadProgress(bookKey.value)
+    lastSavedCfi = saved?.cfi || ''
     try {
       await r.display(saved?.cfi || undefined)
     } catch (e) {
@@ -592,14 +594,7 @@ async function setup() {
         locationsReady.value = true
         const loc = r.currentLocation()
         updateProgress(loc)
-        if (loc?.start?.cfi) {
-          const savedEntry = saveProgress(id, {
-            cfi: loc.start.cfi,
-            percentage: progress.value
-          })
-          savedState.value = savedEntry ? '本地已保存' : '本地保存失败'
-          if (savedEntry) emit('progress', { id })
-        }
+        if (loc?.start?.cfi) persistProgress(id, loc.start.cfi)
       })
       .catch((e) => {
         if (alive()) notify('阅读索引生成失败：' + errorText(e))
@@ -608,17 +603,7 @@ async function setup() {
     r.on('relocated', (location) => {
       if (!alive()) return
       updateProgress(location)
-      const savedEntry = saveProgress(id, {
-        cfi: location.start.cfi,
-        percentage: progress.value
-      })
-      savedState.value = savedEntry ? '本地已保存' : '本地保存失败'
-      if (savedEntry)
-        emit('progress', {
-          id,
-          cfi: location.start.cfi,
-          percentage: progress.value
-        })
+      persistProgress(id, location.start.cfi)
       currentHref.value = location.start.href || ''
       const chap = findChapter(location.start.href)
       if (chap) currentChapter.value = chap
@@ -652,6 +637,46 @@ function updateProgress(location) {
     const pct = b.locations.percentageFromCfi(location.start.cfi)
     progress.value = Math.round((pct || 0) * 100)
   }
+}
+
+function persistProgress(id, cfi) {
+  const percentage = progress.value
+  const savedEntry = saveProgress(id, { cfi, percentage })
+  savedState.value = savedEntry ? '本地已保存' : '本地保存失败'
+  if (savedEntry) {
+    lastSavedCfi = cfi
+    emit('progress', { id, cfi, percentage })
+  }
+}
+
+function checkpointProgress() {
+  const r = rendition.value
+  if (loading.value || errorMsg.value || !r) return
+  let location
+  try {
+    // epub.js defers `relocated` to an animation frame that may never run on exit.
+    location = r.currentLocation()
+  } catch (e) {
+    console.warn('无法读取当前阅读位置', e)
+    return
+  }
+  const cfi = location?.start?.cfi
+  // Cloud sync can update storage while this reader is still on an old page.
+  if (!cfi || cfi === lastSavedCfi) return
+  // epub.js can locate a fixed-layout page before it reveals the iframe.
+  const shown = r.getContents().some((contents) =>
+    contents.sectionIndex === location.start.index &&
+    contents.document.defaultView?.frameElement?.style.visibility === 'visible'
+  )
+  if (!shown) return
+  const id = bookKey.value
+  updateProgress(location)
+  const saved = loadProgress(id)
+  if (saved?.cfi === cfi && saved.percentage === progress.value) {
+    lastSavedCfi = cfi
+    return
+  }
+  persistProgress(id, cfi)
 }
 
 function tocIndexOf(href) {
@@ -792,13 +817,22 @@ watch(
       </div>
 
       <div class="relative">
+        <div
+          v-if="settingsOpen"
+          class="fixed inset-0 z-40"
+          aria-hidden="true"
+          @click="settingsOpen = false"
+        ></div>
         <button
           class="rounded-lg p-2 transition-colors"
-          :class="theme.hover"
+          :class="[theme.hover, { 'relative z-50': settingsOpen }]"
           title="阅读设置"
+          aria-label="阅读设置"
+          :aria-expanded="settingsOpen"
           @click="settingsOpen = !settingsOpen"
         >
           <svg
+            aria-hidden="true"
             xmlns="http://www.w3.org/2000/svg"
             viewBox="0 0 24 24"
             fill="none"
@@ -808,15 +842,13 @@ watch(
             stroke-linejoin="round"
             class="h-5 w-5"
           >
-            <path d="M4 7h10M4 12h16M4 17h7" />
-            <circle cx="18" cy="7" r="2" />
-            <circle cx="15" cy="17" r="2" />
+            <path d="M5 3v5m0 4v9M12 3v10m0 4v4M19 3v2m0 4v12M2 8h6m1 9h6m1-12h6" />
           </svg>
         </button>
 
         <div
           v-if="settingsOpen"
-          class="absolute right-0 top-12 z-20 w-60 rounded-xl border p-4 shadow-xl"
+          class="absolute right-0 top-12 z-50 w-60 rounded-xl border p-4 shadow-xl"
           :class="[theme.border, theme.surface]"
         >
           <p
@@ -976,11 +1008,6 @@ watch(
       </button>
     </header>
 
-    <OfflineSyncNotice
-      :connection="connection"
-      :busy="sync.running"
-      @recover="emit('recover-sync')"
-    />
     <div
       v-if="connection.status === 'online' && sync.error"
       role="status"
@@ -1169,11 +1196,18 @@ watch(
     <div
       v-show="toolbarVisible"
       role="status"
-      class="flex justify-between gap-2 border-t px-4 py-1 text-[11px]"
+      class="flex min-h-6 items-center justify-between gap-2 border-t px-4 text-[11px]"
       :class="[theme.surface, theme.border, theme.muted]"
     >
-      <span>{{ savedState }}</span
-      ><span v-if="sync.running || sync.message">{{ sync.message }}</span>
+      <div class="flex items-center gap-1.5">
+        <span>{{ savedState }}</span>
+        <OfflineSyncButton
+          :connection="connection"
+          :busy="sync.running"
+          @recover="emit('recover-sync')"
+        />
+      </div>
+      <span v-if="sync.running || sync.message">{{ sync.message }}</span>
     </div>
     <!-- Footer / progress -->
     <footer
