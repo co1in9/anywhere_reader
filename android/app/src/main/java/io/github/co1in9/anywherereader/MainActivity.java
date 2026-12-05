@@ -12,7 +12,9 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(VolumeKeysPlugin.class);
+        registerPlugin(ApkUpdaterPlugin.class);
         super.onCreate(savedInstanceState);
+        getBridge().getWebView().getSettings().setSupportZoom(false);
     }
 
     void setVolumeKeys(VolumeKeysPlugin plugin) {

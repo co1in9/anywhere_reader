@@ -138,6 +138,7 @@ function onTouchStart(e) {
       y: e.touches[0].clientY,
       time: Date.now()
     }
+  else touchStart = null
 }
 function onTouchEnd(e) {
   const end = e.changedTouches?.[0]
@@ -284,6 +285,7 @@ function registerThemes() {
 // iframe (which also carries the @font-face rules for bundled fonts).
 function contentCss() {
   const rules = [
+    'html, body { touch-action: pan-x pan-y !important; }',
     `body, body p, body div, body li, body blockquote { line-height: ${prefs.lineHeight} !important; }`
   ]
   if (prefs.font !== 'system') {
@@ -758,7 +760,7 @@ watch(
 
 <template>
   <div
-    class="safe-x flex h-full flex-col"
+    class="safe-x flex h-full touch-pan-x touch-pan-y flex-col"
     :class="[
       theme.app,
       prefs.theme === 'eink' ? 'eink-mode' : '',
@@ -861,7 +863,7 @@ watch(
             <button
               v-for="key in THEME_KEYS"
               :key="key"
-              class="flex-1 rounded-lg border px-2 py-1.5 text-sm transition-colors"
+              class="flex-1 whitespace-nowrap rounded-lg border px-1 py-1.5 text-sm transition-colors"
               :class="
                 prefs.theme === key
                   ? 'border-violet-500 ' + theme.active

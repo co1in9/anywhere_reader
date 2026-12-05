@@ -42,6 +42,8 @@ const books = ref([])
 const progress = ref({})
 const currentBook = ref(null)
 const reader = ref(null)
+const apkUpdate = ref(null)
+const apkDownloading = ref(false)
 const showSettings = ref(false)
 const removing = ref(null)
 const purging = ref(null)
@@ -324,11 +326,17 @@ function onBack() {
 }
 let removeBackHandler = null
 onMounted(() => {
-  if (isNativeApp)
-    import('./reader/native.js')
+  if (isNativeApp) {
+    const native = import('./reader/native.js')
+    native
       .then(({ onBackButton }) => onBackButton(onBack))
       .then((remove) => (removeBackHandler = remove))
       .catch(report)
+    native
+      .then(({ findNativeUpdate }) => findNativeUpdate())
+      .then((release) => (apkUpdate.value = release))
+      .catch(() => {}) // An offline automatic check must not interrupt reading.
+  }
   document.addEventListener('visibilitychange', onVisibility)
   window.addEventListener('pagehide', checkpointReaderProgress)
   window.addEventListener('storage', onStorage)
@@ -365,6 +373,20 @@ async function doSync() {
 async function updateApp() {
   await flushProgress()
   await applyUpdate()
+}
+async function updateAndroid() {
+  if (!apkUpdate.value || apkDownloading.value) return
+  apkDownloading.value = true
+  try {
+    const { installNativeUpdate } = await import('./reader/native.js')
+    const result = await installNativeUpdate(apkUpdate.value.tag)
+    if (result.permissionRequired)
+      notify('允许此应用安装未知来源应用后，返回并再次点击「下载更新」。', 'info')
+  } catch (e) {
+    notify('更新 APK 失败：' + errorText(e))
+  } finally {
+    apkDownloading.value = false
+  }
 }
 function saveSettings(cfg) {
   if (sync.running || !saveWebDAVConfig(cfg)) return
@@ -459,6 +481,26 @@ function saveSettings(cfg) {
       </div>
     </div>
 
+    <div
+      v-if="apkUpdate && !currentBook"
+      role="status"
+      class="fixed bottom-4 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 whitespace-nowrap rounded-full bg-zinc-900 px-4 py-2 text-sm text-white shadow-lg"
+    >
+      <span>新版本 {{ apkUpdate.version }}</span>
+      <button
+        class="rounded-full bg-violet-500 px-3 py-1 font-medium disabled:opacity-50"
+        :disabled="apkDownloading"
+        @click="updateAndroid"
+      >
+        {{ apkDownloading ? '下载中…' : '下载更新' }}
+      </button>
+      <button
+        class="text-zinc-400 disabled:opacity-50"
+        aria-label="稍后更新"
+        :disabled="apkDownloading"
+        @click="apkUpdate = null"
+      >✕</button>
+    </div>
     <div
       v-if="updateReady"
       class="fixed bottom-4 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-full bg-zinc-900 px-4 py-2 text-sm text-white shadow-lg"

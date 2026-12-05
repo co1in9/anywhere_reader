@@ -1,8 +1,22 @@
 // Android (Capacitor) helpers. Only loaded when running inside the native app,
 // so the web build never fetches this chunk.
 import { App } from '@capacitor/app'
+import { Capacitor, registerPlugin } from '@capacitor/core'
 import { Directory, Filesystem } from '@capacitor/filesystem'
 import { Share } from '@capacitor/share'
+import { checkAndroidUpdate } from './android-update.js'
+
+const apkUpdater = Capacitor.isPluginAvailable('ApkUpdater') ? registerPlugin('ApkUpdater') : null
+
+export async function findNativeUpdate() {
+  if (!apkUpdater) return null
+  const { version } = await App.getInfo()
+  return checkAndroidUpdate(version)
+}
+
+export function installNativeUpdate(tag) {
+  return apkUpdater.downloadAndInstall({ tag })
+}
 
 const EXPORT_DIR = 'exports'
 // Multiple of 3 so each chunk encodes to standalone base64.

@@ -74,8 +74,8 @@ jobs:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set; the APK is signed with a throwaway debug key and cannot upgrade earlier installs."
-            exit 0
+            echo "::error::Release signing key is required to upgrade existing installations."
+            exit 1
           fi
           echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
@@ -92,6 +92,14 @@ jobs:
           mkdir -p ../out
           cp app/build/outputs/apk/release/app-release.apk "../out/anywhere-reader-$TAG.apk"
 
+      - name: Verify APK update signature
+        run: |
+          set -o pipefail
+          # Same signer as the public v1.2.0 APK, so Android can upgrade in place.
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          "$signer" verify --print-certs out/*.apk | \
+            grep -Fx 'Signer #1 certificate SHA-256 digest: 6b956e8769cdb7f819367204525016501009723babf5abaefa7457c487df5bfc'
+
       - uses: actions/upload-artifact@v6
         with:
           name: anywhere-reader-${{ env.TAG }}
@@ -102,6 +110,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "$TAG" --generate-notes --target "$GITHUB_SHA"
+            gh release create "$TAG" out/*.apk --title "$TAG" --generate-notes --target "$GITHUB_SHA"
+          else
+            gh release upload "$TAG" out/*.apk --clobber
           fi
-          gh release upload "$TAG" out/*.apk --clobber

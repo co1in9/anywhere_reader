@@ -225,6 +225,19 @@ try {
   await send('Emulation.setDeviceMetricsOverride', { width: 360, height: 740, deviceScaleFactor: 1, mobile: false })
   assert.ok(await evaluate(`${offline}.closest('[role="status"]').getBoundingClientRect().height <= 26`))
   console.log('PASS: offline recovery is available in existing controls without a banner')
+
+  await evaluate(`${settings}.click()`)
+  const eink = 'Array.from(document.querySelectorAll("button")).find(button => button.textContent.trim() === "墨水屏")'
+  assert.equal(await evaluate(`(() => {
+    const range = document.createRange();
+    range.selectNodeContents(${eink});
+    return range.getClientRects().length;
+  })()`), 1, 'the e-ink label fits on one line on a narrow screen')
+  await until(`(() => {
+    const root = document.querySelector('.epub-container iframe')?.contentDocument?.documentElement;
+    return root && getComputedStyle(root).touchAction === 'pan-x pan-y';
+  })()`)
+  console.log('PASS: narrow theme labels stay on one line and the EPUB opts out of pinch zoom')
 } finally {
   socket?.close()
   chrome.kill()
