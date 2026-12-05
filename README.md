@@ -101,7 +101,7 @@ bun run preview    # 本地预览生产构建
 - 推送 `v*` 标签（如 `git tag v1.0.0 && git push origin v1.0.0`）或在 Actions 页手动运行「Android APK」，会构建 APK 并上传到对应的 GitHub Release（不存在时自动创建）
 - 工作流：`.github/workflows/android.yml`；`versionName` 取标签去掉 `v`，`versionCode` 取运行序号
 - 应用内不注册 Service Worker（资源已打包在 APK 内）；导出备份会调用系统分享面板保存
-- 从 v1.3.0 开始，APK 启动时自动检查本仓库的正式 GitHub Release；有新版时可在书架下载，由 Android 安装器确认覆盖更新。首次安装可能需允许本应用安装未知来源应用，授权后返回再点「下载更新」。
+- 支持应用内更新的 APK 启动时会自动检查本仓库的正式 GitHub Release；有新版时可在书架下载，由 Android 安装器确认覆盖更新。首次安装可能需允许本应用安装未知来源应用，授权后返回再点「下载更新」。
 - WebDAV 同步同样需要服务器开启 CORS（来源为 `https://localhost`）
 
 ### 签名

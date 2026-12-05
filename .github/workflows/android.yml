@@ -94,11 +94,23 @@ jobs:
 
       - name: Verify APK update signature
         run: |
-          set -o pipefail
           # Same signer as the public v1.2.0 APK, so Android can upgrade in place.
-          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
-          "$signer" verify --print-certs out/*.apk | \
-            grep -Fx 'Signer #1 certificate SHA-256 digest: 6b956e8769cdb7f819367204525016501009723babf5abaefa7457c487df5bfc'
+          verifier=$(find "$ANDROID_HOME/build-tools" -path '*/lib/apksigner.jar' -type f | sort -V | tail -n 1)
+          if [ -z "$verifier" ]; then
+            echo "::error::No apksigner.jar found in Android SDK build-tools"
+            exit 1
+          fi
+          if ! certs=$(java -jar "$verifier" verify --print-certs "out/anywhere-reader-$TAG.apk" 2>&1); then
+            echo "$certs"
+            echo "::error::APK signature verification failed with $(basename "$(dirname "$(dirname "$verifier")")"): $(echo "$certs" | head -n 1)"
+            exit 1
+          fi
+          echo "$certs"
+          digest=$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ { print tolower($NF) }' <<< "$certs")
+          if [ "$digest" != '6b956e8769cdb7f819367204525016501009723babf5abaefa7457c487df5bfc' ]; then
+            echo "::error::APK signer differs from v1.2.0 (observed: ${digest//$'\n'/, })"
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v6
         with:
