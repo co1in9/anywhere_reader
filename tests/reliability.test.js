@@ -2,6 +2,7 @@ import { test, expect, beforeAll, beforeEach, afterEach } from 'bun:test'
 import { indexedDB, IDBDatabase } from 'fake-indexeddb'
 import {
   putBook,
+  deleteBook,
   getBook,
   listBooks,
   removeBook,
@@ -18,12 +19,16 @@ import {
   saveAllProgress,
   loadAllProgress,
   saveWebDAVConfig,
+  setReadingStatus,
+  loadPrefs,
+  savePrefs,
   saveBookmarks
 } from '../src/reader/storage.js'
 import { notice } from '../src/reader/feedback.js'
 import { syncProgress } from '../src/reader/sync.js'
 import { exportBackup, importBackup } from '../src/reader/backup.js'
 import JSZip from 'jszip'
+import * as backupTools from '../src/reader/backup.js'
 
 const originalFetch = globalThis.fetch
 const values = new Map()
@@ -40,6 +45,39 @@ localStorage.setItem = (key, value) => {
   setItem(key, value)
 }
 const oldBlob = new Blob(['legacy-book'])
+
+test('batch actions affect only selected records and export only their EPUBs', async () => {
+  const ids = ['batch-a', 'batch-b']
+  try {
+    for (const id of ids)
+      await putBook({ id, title: '同名', blob: new Blob([id]) })
+    await removeBook(ids, 'sync')
+    expect((await getBook(ids[0])).removalMode).toBe('sync')
+    expect((await getBook(ids[1])).removedAt).toBeGreaterThan(0)
+    expect((await getBook('old')).removedAt).toBeFalsy()
+    await restoreBook(ids)
+    expect((await getBook(ids[1])).removedAt).toBe(0)
+    setReadingStatus(ids, 'finished')
+    expect(loadProgress(ids[0]).status).toBe('finished')
+    expect(loadProgress(ids[1]).status).toBe('finished')
+    const zip = await JSZip.loadAsync(
+      await (await backupTools.exportBooks(ids)).arrayBuffer()
+    )
+    expect(Object.keys(zip.files)).toHaveLength(2)
+    expect(
+      await Promise.all(Object.values(zip.files).map((f) => f.async('string')))
+    ).toEqual(ids)
+  } finally {
+    for (const id of ids) await deleteBook(id)
+  }
+})
+
+test('reading gesture preference survives reload and rejects unknown values', () => {
+  savePrefs({ gesture: 'left' })
+  expect(loadPrefs().gesture).toBe('left')
+  savePrefs({ gesture: 'unknown' })
+  expect(loadPrefs().gesture).toBe('classic')
+})
 
 beforeAll(async () => {
   await new Promise((resolve, reject) => {
@@ -366,7 +404,10 @@ test('import rejects corrupt input and deduplicates valid EPUB content', async (
 
 test('invalid saved preferences fall back to usable reading settings', async () => {
   const { loadPrefs } = await import('../src/reader/storage.js')
-  localStorage.setItem('anywhere-reader:prefs', JSON.stringify({ theme: 'unknown', fontSize: 'broken', lineHeight: null }))
+  localStorage.setItem(
+    'anywhere-reader:prefs',
+    JSON.stringify({ theme: 'unknown', fontSize: 'broken', lineHeight: null })
+  )
   const prefs = loadPrefs()
   expect(prefs.theme).toBe('light')
   expect(prefs.fontSize).toBe(100)
@@ -378,6 +419,8 @@ test('damaged cloud book is rejected before insertion', async () => {
   const { data } = davFixture()
   const id = 'ffffffffffffffff'
   data.set(`/r/books/${id}.epub`, { body: 'wrong bytes', etag: '"bad"' })
-  await expect(syncAll({ url: 'https://dav.test', baseDir: '/r' })).rejects.toThrow('校验失败')
+  await expect(
+    syncAll({ url: 'https://dav.test', baseDir: '/r' })
+  ).rejects.toThrow('校验失败')
   expect(await getBook(id)).toBe(null)
 })

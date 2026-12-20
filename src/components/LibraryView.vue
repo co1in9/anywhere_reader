@@ -1,6 +1,6 @@
 <script setup>
-import { ref, computed, onBeforeUnmount } from 'vue'
-import { notify, errorText } from '../reader/feedback.js'
+import { ref, computed, nextTick, watch, onBeforeUnmount } from 'vue'
+import { notify, errorText, pulse } from '../reader/feedback.js'
 import { canInstall, promptInstall, isNativeApp } from '../reader/pwa.js'
 import logoUrl from '../assets/logo.png'
 import OfflineSyncButton from './OfflineSyncButton.vue'
@@ -39,6 +39,97 @@ const error = ref('')
 const fileInput = ref(null)
 
 const query = ref('')
+const searchVisible = ref(false)
+const searchField = ref(null)
+const options = ref(null)
+const actions = ref(null)
+const current = ref(null)
+const selected = ref(new Set())
+let pressTimer
+let pressStart
+let held = false
+function cancelPress() {
+  clearTimeout(pressTimer)
+  pressStart = null
+}
+function startPress(event, book) {
+  cancelPress()
+  held = false
+  if (book.removedAt || event.button !== 0 || event.target.closest('button'))
+    return
+  pressStart = event
+  pressTimer = setTimeout(() => {
+    held = true
+    toggle(book.id)
+  }, 480)
+}
+function movePress(event) {
+  if (
+    pressStart &&
+    Math.hypot(
+      event.clientX - pressStart.clientX,
+      event.clientY - pressStart.clientY
+    ) > 10
+  )
+    cancelPress()
+}
+function toggle(id) {
+  if (selected.value.has(id)) selected.value.delete(id)
+  else selected.value.add(id)
+  pulse()
+}
+function clickCard(book) {
+  if (!held) activate(book)
+  held = false
+}
+function openRecycleBin() {
+  filter.value = 'removed'
+  options.value.close()
+}
+function bookAction(action, status) {
+  actions.value.close()
+  const id = current.value.id
+  if (action === 'select') toggle(id)
+  else if (action === 'status') emit(action, id, status)
+  else emit(action, [id])
+}
+function activate(book) {
+  if (book.removedAt) return
+  if (selected.value.size) toggle(book.id)
+  else emit('open', book.id)
+}
+function batch(action) {
+  const ids = [...selected.value]
+  selected.value.clear()
+  if (action === 'status') emit('status', ids, 'finished')
+  else emit(action, ids)
+}
+const compact = ref(true)
+const states = {
+  all: '全部',
+  reading: '在读',
+  unread: '未读',
+  finished: '已读'
+}
+function toggleSearch() {
+  searchVisible.value = !searchVisible.value
+  if (searchVisible.value) nextTick(() => searchField.value.focus())
+  else query.value = ''
+}
+function showActions(book) {
+  current.value = book
+  actions.value.showModal()
+}
+function back() {
+  if (actions.value.open) actions.value.close()
+  else if (options.value.open) options.value.close()
+  else if (selected.value.size) selected.value.clear()
+  else if (searchVisible.value) toggleSearch()
+  else if (filter.value === 'removed') filter.value = 'all'
+  else return false
+  return true
+}
+defineExpose({ back })
 const sort = ref('recent')
 const filter = ref('all')
 const backupInput = ref(null)
@@ -77,6 +168,12 @@ const displayedBooks = computed(() => {
           : (props.progress[b.id]?.updatedAt || b.addedAt) -
             (props.progress[a.id]?.updatedAt || a.addedAt)
     )
+})
+watch(displayedBooks, (items) => {
+  cancelPress()
+  const visible = new Set(items.map((b) => b.id))
+  for (const id of selected.value)
+    if (!visible.has(id)) selected.value.delete(id)
 })
 const lastBook = computed(
   () =>
@@ -176,6 +273,7 @@ function coverOf(book) {
 }
 
 onBeforeUnmount(() => {
+  cancelPress()
   for (const { url } of coverCache.values()) {
     URL.revokeObjectURL(url)
   }
@@ -185,7 +283,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div
-    class="safe-x safe-bottom min-h-full bg-zinc-50 text-zinc-800"
+    class="library safe-x safe-bottom min-h-full bg-zinc-50 text-zinc-800"
     @dragover.prevent="dragging = true"
     @dragenter.prevent="dragging = true"
     @dragleave.prevent="dragging = false"
@@ -193,7 +291,7 @@ onBeforeUnmount(() => {
   >
     <!-- Top bar -->
     <header
-      class="library-header sticky top-0 z-10 flex items-center gap-3 border-b border-zinc-200 bg-white/90 px-4 pb-3 backdrop-blur"
+      class="library-header sticky top-0 z-10 flex items-center gap-1 border-b border-zinc-200 bg-white/90 px-3 pb-3 backdrop-blur"
     >
       <img
         :src="logoUrl"
@@ -203,7 +301,8 @@ onBeforeUnmount(() => {
       <h1
         class="min-w-0 flex-1 truncate text-base font-bold tracking-tight sm:text-lg"
       >
-        Anywhere Reader
+        <span class="sm:hidden">书架</span
+        ><span class="hidden sm:inline">Anywhere Reader</span>
       </h1>
 
       <span
@@ -215,31 +314,29 @@ onBeforeUnmount(() => {
         sync.error
       }}</span>
 
-      <button
-        v-if="canInstall"
-        class="flex items-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-sm font-medium text-white transition-colors hover:bg-violet-700"
-        title="安装为应用"
-        @click="promptInstall()"
-      >
+      <button aria-label="搜索书架" @click="toggleSearch">
         <svg
-          xmlns="http://www.w3.org/2000/svg"
+          class="mx-auto size-5"
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"
           stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          class="h-4 w-4"
         >
-          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-          <polyline points="7 10 12 15 17 10" />
-          <line x1="12" y1="15" x2="12" y2="3" />
+          <circle cx="10" cy="10" r="7" />
+          <path d="M15 15l6 6" />
         </svg>
-        安装
       </button>
-
+      <button
+        aria-label="书架选项"
+        class="text-xl"
+        @click="options.showModal()"
+      >
+        ⋯
+      </button>
       <OfflineSyncButton
-        v-if="connection.status === 'offline' || connection.status === 'recovering'"
+        v-if="
+          connection.status === 'offline' || connection.status === 'recovering'
+        "
         :connection="connection"
         :busy="sync.running"
         class="min-h-9 min-w-9 border border-amber-200"
@@ -269,7 +366,7 @@ onBeforeUnmount(() => {
           <polyline points="21 3 21 9 15 9" />
           <polyline points="3 21 3 15 9 15" />
         </svg>
-        同步
+        <span class="hidden sm:inline">同步</span>
       </button>
 
       <button
@@ -302,8 +399,7 @@ onBeforeUnmount(() => {
         class="mb-3 flex items-center gap-2 rounded-lg bg-white p-3 text-sm"
         :class="sync.error ? 'text-red-700' : 'text-zinc-600'"
       >
-        <span class="flex-1">{{ sync.error || sync.message }}</span
-        ><button
+        <span class="flex-1">{{ sync.error || sync.message }}</span><button
           v-if="sync.error"
           :disabled="sync.running"
           class="underline"
@@ -333,11 +429,22 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <button
-        v-if="lastBook && filter !== 'removed'"
+        v-if="lastBook && filter === 'all' && !query && !selected.size"
         class="mb-4 flex w-full items-center justify-between gap-3 rounded-xl border border-violet-200 bg-violet-50 p-4 text-left"
         @click="emit('open', lastBook.id)"
       >
-        <span class="min-w-0"
+        <img
+          v-if="coverOf(lastBook)"
+          class="h-20 w-14 rounded object-cover shadow"
+          :src="coverOf(lastBook)"
+          alt=""
+        />
+        <span
+          v-else
+          class="grid h-20 w-14 shrink-0 place-items-center rounded bg-violet-600 text-xl text-white"
+          >{{ lastBook.title[0] }}</span
+        >
+        <span class="min-w-0 flex-1"
           ><span class="block text-xs text-violet-700"
             >继续阅读 · {{ pct(lastBook.id) }}%</span
           ><span class="block truncate font-semibold">{{
@@ -345,71 +452,167 @@ onBeforeUnmount(() => {
           }}</span></span
         ><span class="shrink-0 text-sm text-violet-700">继续 →</span>
       </button>
-      <div class="flex flex-wrap gap-2">
-        <input
-          v-model="query"
-          type="search"
-          aria-label="搜索书籍"
-          placeholder="搜索书名或作者"
-          class="min-w-0 flex-1 rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm"
-        />
-        <select
-          v-model="sort"
-          aria-label="书架排序"
-          class="rounded-lg border border-zinc-300 bg-white px-2 text-sm"
-        >
-          <option value="recent">最近阅读</option>
-          <option value="added">最近添加</option>
-          <option value="title">书名</option>
-        </select>
-        <select
-          v-model="filter"
-          aria-label="筛选书籍"
-          class="rounded-lg border border-zinc-300 bg-white px-2 text-sm"
-        >
-          <option value="all">全部</option>
-          <option value="unread">未读</option>
-          <option value="reading">在读</option>
-          <option value="finished">已读</option>
-          <option value="removed">回收站</option>
-        </select>
-      </div>
-      <details
-        class="mt-3 rounded-lg border border-zinc-200 bg-white p-3 text-sm"
-        @toggle="inspectStorage"
-      >
-        <summary class="cursor-pointer font-medium">备份与存储</summary>
-        <p class="my-2 text-xs text-zinc-600">
-          {{ storageInfo }}{{ persistent ? ' · 已启用持久存储' : '' }}
-        </p>
-        <div class="flex flex-wrap gap-2">
+      <input
+        v-if="searchVisible"
+        ref="searchField"
+        v-model="query"
+        type="search"
+        aria-label="搜索书籍"
+        placeholder="搜索书名或作者"
+        class="mb-2 w-full rounded-xl border border-zinc-200 bg-white px-3"
+        @keydown.esc="toggleSearch"
+      />
+      <nav v-if="hasBooks || filter === 'removed'" class="flex gap-1 text-sm">
+        <button v-if="filter === 'removed'" @click="filter = 'all'">
+          ‹ 回收站 · 返回书架
+        </button>
+        <template v-else>
           <button
-            class="rounded border px-3 py-2 disabled:opacity-50"
-            :disabled="transfer.running"
-            @click="emit('backup')"
+            v-for="(label, key) in states"
+            :key="key"
+            :aria-pressed="filter === key"
+            class="flex-1 rounded-xl"
+            :class="
+              filter === key
+                ? 'bg-violet-100 font-semibold text-violet-800'
+                : 'text-zinc-600'
+            "
+            @click="filter = key"
           >
-            导出备份</button
-          ><button
-            class="rounded border px-3 py-2 disabled:opacity-50"
-            :disabled="transfer.running"
-            @click="backupInput.click()"
+            {{ label }}
+          </button>
+        </template>
+      </nav>
+      <dialog ref="options" aria-label="书架选项" @click.self="options.close()">
+        <div class="p-4">
+          <div class="flex items-center justify-between">
+            <strong>书架选项</strong
+            ><button aria-label="关闭书架选项" @click="options.close()">
+              完成
+            </button>
+          </div>
+          <label class="flex items-center justify-between"
+            >排序<select v-model="sort" aria-label="书架排序">
+              <option value="recent">最近阅读</option>
+              <option value="added">最近添加</option>
+              <option value="title">书名</option>
+            </select></label
           >
-            恢复备份</button
-          ><button
-            v-if="!persistent"
-            class="rounded border px-3 py-2"
-            @click="persistStorage"
+          <label class="flex items-center justify-between"
+            >视图<select v-model="compact" aria-label="书架视图">
+              <option :value="true">紧凑</option>
+              <option :value="false">大封面</option>
+            </select></label
           >
-            保护本地存储
+          <button
+            class="block"
+            @click="openRecycleBin"
+          >
+            回收站
+          </button>
+          <button
+            v-if="canInstall"
+            class="flex items-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-sm font-medium text-white transition-colors hover:bg-violet-700"
+            title="安装为应用"
+            @click="promptInstall()"
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              class="h-4 w-4"
+            >
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            安装
+          </button>
+
+          <details
+            class="mt-3 rounded-lg border border-zinc-200 bg-white p-3 text-sm"
+            @toggle="inspectStorage"
+          >
+            <summary class="cursor-pointer font-medium">备份与存储</summary>
+            <p class="my-2 text-xs text-zinc-600">
+              {{ storageInfo }}{{ persistent ? ' · 已启用持久存储' : '' }}
+            </p>
+            <div class="flex flex-wrap gap-2">
+              <button
+                class="rounded border px-3 py-2 disabled:opacity-50"
+                :disabled="transfer.running"
+                @click="emit('backup')"
+              >
+                导出备份</button
+              ><button
+                class="rounded border px-3 py-2 disabled:opacity-50"
+                :disabled="transfer.running"
+                @click="backupInput.click()"
+              >
+                恢复备份</button
+              ><button
+                v-if="!persistent"
+                class="rounded border px-3 py-2"
+                @click="persistStorage"
+              >
+                保护本地存储
+              </button>
+            </div>
+            <p class="mt-2 text-xs text-zinc-600">
+              备份包含书籍、进度、书签和阅读设置，不包含 WebDAV 密码。
+            </p>
+            <p v-if="!isNativeApp" class="mt-2 text-xs text-zinc-600">
+              iPhone / iPad：Safari 分享菜单 → 添加到主屏幕，即可安装。
+            </p>
+          </details>
+        </div>
+      </dialog>
+      <dialog ref="actions" aria-label="书籍操作" @click.self="actions.close()">
+        <div v-if="current" class="p-4">
+          <div class="flex items-center justify-between">
+            <strong class="break-all">{{ current.title }}</strong
+            ><button aria-label="关闭书籍操作" @click="actions.close()">
+              ✕
+            </button>
+          </div>
+          <p class="my-2 text-sm text-zinc-500">
+            {{ current.author || '未知作者' }} · {{ pct(current.id) }}%
+          </p>
+          <div class="flex gap-2">
+            <button
+              v-for="key in ['unread', 'reading', 'finished']"
+              :key="key"
+              class="flex-1 rounded-lg border border-zinc-200"
+              :class="{ 'bg-violet-100': stateOf(current) === key }"
+              @click="bookAction('status', key)"
+            >
+              {{ states[key] }}
+            </button>
+          </div>
+          <button
+            class="block"
+            @click="bookAction('select')"
+          >
+            多选
+          </button>
+          <button
+            class="block"
+            @click="bookAction('backup')"
+          >
+            导出 EPUB 压缩包
+          </button>
+          <button
+            class="block text-red-700"
+            @click="bookAction('delete')"
+          >
+            移至回收站
           </button>
         </div>
-        <p class="mt-2 text-xs text-zinc-600">
-          备份包含书籍、进度、书签和阅读设置，不包含 WebDAV 密码。
-        </p>
-        <p v-if="!isNativeApp" class="mt-2 text-xs text-zinc-600">
-          iPhone / iPad：Safari 分享菜单 → 添加到主屏幕，即可安装。
-        </p>
-      </details>
+      </dialog>
     </div>
 
     <!-- Empty state -->
@@ -462,46 +665,59 @@ onBeforeUnmount(() => {
         {{ filter === 'removed' ? '回收站为空' : '没有匹配的书籍' }}
       </p>
       <div
-        class="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5"
+        class="grid gap-3 pb-24 sm:gap-5"
+        :class="
+          compact && filter !== 'removed'
+            ? 'grid-cols-2 min-[360px]:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
+            : 'grid-cols-2 md:grid-cols-3'
+        "
       >
-        <!-- Add tile -->
+        <div
+          v-if="selected.size"
+          class="safe-x safe-bottom fixed inset-x-0 bottom-0 z-20 flex justify-around border-t border-zinc-200 bg-white text-sm shadow-lg"
+        >
+          <button @click="selected.clear()">
+            取消 · 已选 {{ selected.size }}
+          </button>
+          <button @click="selected = new Set(displayedBooks.map((b) => b.id))">
+            全选
+          </button>
+          <button aria-label="批量标记已读" @click="batch('status')">
+            已读
+          </button>
+          <button :disabled="transfer.running" @click="batch('backup')">
+            导出
+          </button>
+          <button class="text-red-700" @click="batch('delete')">移除</button>
+        </div>
         <button
-          type="button"
-          class="flex aspect-[3/4] flex-col items-center justify-center rounded-xl border-2 border-dashed text-zinc-500 transition-colors"
-          :class="
-            dragging
-              ? 'border-violet-500 bg-violet-50 text-violet-500'
-              : 'border-zinc-300 hover:border-violet-400 hover:text-violet-500'
-          "
+          v-else-if="filter !== 'removed'"
+          aria-label="添加书籍"
+          class="add-book fixed z-10 size-14 rounded-full bg-violet-600 text-3xl text-white shadow-lg"
           @click="fileInput.click()"
         >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.5"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            class="h-9 w-9"
-          >
-            <line x1="12" y1="5" x2="12" y2="19" />
-            <line x1="5" y1="12" x2="19" y2="12" />
-          </svg>
-          <span class="mt-2 text-sm">添加书籍</span>
+          ＋
         </button>
-
         <!-- Book cards -->
         <div
           v-for="book in displayedBooks"
           :key="book.id"
           class="group relative flex cursor-pointer flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm transition-shadow hover:shadow-md"
-          @click="!book.removedAt && emit('open', book.id)"
+          :class="{ 'ring-2 ring-violet-600': selected.has(book.id) }"
+          :aria-pressed="selected.size ? selected.has(book.id) : undefined"
+          @pointerdown="startPress($event, book)"
+          @pointermove="movePress"
+          @pointerup="cancelPress"
+          @pointercancel="cancelPress"
+          @pointerleave="cancelPress"
+          @contextmenu.prevent
+          @dragstart.prevent
+          @click="clickCard(book)"
           role="button"
           :tabindex="book.removedAt ? -1 : 0"
           :aria-label="'阅读 ' + book.title"
-          @keydown.enter.self="!book.removedAt && emit('open', book.id)"
-          @keydown.space.prevent.self="!book.removedAt && emit('open', book.id)"
+          @keydown.enter.self="activate(book)"
+          @keydown.space.prevent.self="activate(book)"
         >
           <div class="relative aspect-[3/4] overflow-hidden bg-zinc-100">
             <img
@@ -523,75 +739,51 @@ onBeforeUnmount(() => {
           </div>
           <button
             v-if="book.removedAt"
-            class="absolute right-2 top-2 rounded bg-white px-2 py-1 text-xs"
+            class="rounded bg-white px-2 py-1 text-xs"
             @click.stop="emit('restore-book', book.id)"
           >
             恢复
           </button>
           <button
             v-if="book.removedAt"
-            class="absolute left-2 top-2 rounded bg-white px-2 py-1 text-xs text-red-700"
+            class="rounded bg-white px-2 py-1 text-xs text-red-700"
             @click.stop="emit('purge-book', book.id)"
           >
             清理文件
           </button>
           <div class="p-2">
-            <p class="truncate text-sm font-medium" :title="book.title">
+            <p
+              class="line-clamp-2 break-all text-sm font-medium"
+              :title="book.title"
+            >
               {{ book.title }}
             </p>
-            <p class="truncate text-xs text-zinc-500">
-              {{ book.author || '未知作者' }}
-            </p>
-            <div class="mt-1.5 flex items-center gap-2">
-              <div class="h-1 flex-1 overflow-hidden rounded-full bg-zinc-200">
+            <div class="mt-2 flex items-center gap-1 text-[11px] text-zinc-500">
+              <div class="h-1 flex-1 overflow-hidden rounded-full bg-zinc-100">
                 <div
-                  class="h-full rounded-full bg-violet-500"
+                  class="h-full bg-violet-500"
                   :style="{ width: pct(book.id) + '%' }"
                 ></div>
               </div>
-              <span class="text-[11px] tabular-nums text-zinc-500"
-                >{{ pct(book.id) }}%</span
-              >
+              {{ stateOf(book) === 'finished' ? '已读' : pct(book.id) + '%' }}
             </div>
-            <select
-              v-if="!book.removedAt"
-              :value="stateOf(book)"
-              :aria-label="book.title + '阅读状态'"
-              class="mt-2 w-full rounded border border-zinc-200 bg-white p-1 text-xs"
-              @click.stop
-              @keydown.stop
-              @change="emit('status', book.id, $event.target.value)"
-            >
-              <option value="unread">未读</option>
-              <option value="reading">在读</option>
-              <option value="finished">已读</option>
-            </select>
           </div>
-          <button
-            class="absolute right-1.5 top-1.5 rounded-full bg-black/40 p-1 text-white opacity-100 transition-opacity hover:bg-black/70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100"
-            v-if="!book.removedAt"
-            :aria-label="'移除 ' + book.title"
-            title="移除到回收站"
-            @click.stop="emit('delete', book.id)"
+          <span
+            v-if="selected.size"
+            class="absolute right-2 top-2 rounded-full bg-violet-600 px-2 text-white"
+            >{{ selected.has(book.id) ? '✓' : '○' }}</span
           >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              class="h-3.5 w-3.5"
-            >
-              <line x1="18" y1="6" x2="6" y2="18" />
-              <line x1="6" y1="6" x2="18" y2="18" />
-            </svg>
+          <button
+            v-else-if="!book.removedAt"
+            class="absolute right-0 top-0 grid place-items-center"
+            :aria-label="'管理 ' + book.title"
+            @click.stop="showActions(book)"
+          >
+            <span class="rounded-full bg-black/50 px-1.5 text-white">⋯</span>
           </button>
         </div>
       </div>
     </div>
-
     <input
       ref="backupInput"
       type="file"

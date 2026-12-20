@@ -42,12 +42,28 @@ const books = ref([])
 const progress = ref({})
 const currentBook = ref(null)
 const reader = ref(null)
+const library = ref(null)
 const apkUpdate = ref(null)
 const apkDownloading = ref(false)
 const showSettings = ref(false)
 const removing = ref(null)
 const purging = ref(null)
 const lastRemoved = ref(null)
+function forgetRemoved(id) {
+  const batch = lastRemoved.value
+  if (!batch?.ids.includes(id)) return
+  const ids = batch.ids.filter((key) => key !== id)
+  lastRemoved.value = ids.length ? { ids, title: `${ids.length} 本书` } : null
+}
+function requestRemoval(ids) {
+  const items = books.value.filter((b) => ids.includes(b.id) && !b.removedAt)
+  if (items.length)
+    removing.value = {
+      ids: items.map((b) => b.id),
+      title:
+        items.length === 1 ? `《${items[0].title}》` : `${items.length} 本书`
+    }
+}
 const transfer = reactive({ running: false, message: '', failed: [] })
 let importQueue = Promise.resolve()
 let coverQueue = Promise.resolve()
@@ -183,17 +199,18 @@ async function openBookById(id) {
   })
 }
 async function onDelete(mode) {
+  const selection = removing.value
+  removing.value = null
   await safely(async () => {
-    await removeBook(removing.value.id, mode)
-    lastRemoved.value = removing.value
-    removing.value = null
+    await removeBook(selection.ids, mode)
+    lastRemoved.value = selection
     await refreshLibrary()
     if (mode === 'sync' && webdavReady()) doSync()
   })
 }
 async function undoRemove() {
   await safely(async () => {
-    await restoreBook(lastRemoved.value.id)
+    await restoreBook(lastRemoved.value.ids)
     lastRemoved.value = null
     await refreshLibrary()
     if (webdavReady() && webdav.autoSync) doSync()
@@ -202,7 +219,7 @@ async function undoRemove() {
 async function restoreRemoved(id) {
   await safely(async () => {
     await restoreBook(id)
-    if (lastRemoved.value?.id === id) lastRemoved.value = null
+    forgetRemoved(id)
     await refreshLibrary()
     if (webdavReady() && webdav.autoSync) doSync()
   })
@@ -210,7 +227,7 @@ async function restoreRemoved(id) {
 async function purgeRemoved() {
   await safely(async () => {
     await purgeBookFiles(purging.value.id)
-    if (lastRemoved.value?.id === purging.value.id) lastRemoved.value = null
+    forgetRemoved(purging.value.id)
     purging.value = null
     await refreshLibrary()
   })
@@ -221,11 +238,19 @@ async function changeStatus(id, status) {
     onProgress()
   }
 }
-async function backup() {
+async function backup(ids) {
   if (transfer.running) return
   transfer.running = true
   try {
-    const { exportBackup, downloadBlob } = await import('./reader/backup.js')
+    const { exportBackup, exportBooks, downloadBlob } =
+      await import('./reader/backup.js')
+    if (ids?.length) {
+      transfer.message = `正在导出 ${ids.length} 本书…`
+      const blob = await exportBooks(ids)
+      await downloadBlob(blob, 'selected-books.zip')
+      transfer.message = `已导出 ${ids.length} 本书`
+      return
+    }
     const blob = await exportBackup((m) => (transfer.message = m))
     await downloadBlob(
       blob,
@@ -233,6 +258,7 @@ async function backup() {
     )
     transfer.message = '备份已导出（不包含 WebDAV 密码）'
   } catch (e) {
+    transfer.message = ''
     report(e)
   } finally {
     transfer.running = false
@@ -321,7 +347,7 @@ function onBack() {
   else if (showSettings.value) showSettings.value = false
   else if (currentBook.value) {
     if (!reader.value?.back()) closeBook()
-  } else return false
+  } else return library.value?.back() ?? false
   return true
 }
 let removeBackHandler = null
@@ -381,7 +407,10 @@ async function updateAndroid() {
     const { installNativeUpdate } = await import('./reader/native.js')
     const result = await installNativeUpdate(apkUpdate.value.tag)
     if (result.permissionRequired)
-      notify('允许此应用安装未知来源应用后，返回并再次点击「下载更新」。', 'info')
+      notify(
+        '允许此应用安装未知来源应用后，返回并再次点击「下载更新」。',
+        'info'
+      )
   } catch (e) {
     notify('更新 APK 失败：' + errorText(e))
   } finally {
@@ -416,6 +445,7 @@ function saveSettings(cfg) {
     />
     <LibraryView
       v-else
+      ref="library"
       :books="books"
       :progress="progress"
       :webdav-configured="webdavReady()"
@@ -430,7 +460,7 @@ function saveSettings(cfg) {
       @retry-import="handleUpload(transfer.failed.map((f) => f.file))"
       @file="handleUpload"
       @open="openBookById"
-      @delete="(id) => (removing = books.find((b) => b.id === id))"
+      @delete="requestRemoval"
       @sync="doSync"
       @recover-sync="recoverSync"
       @settings="showSettings = true"
@@ -446,7 +476,7 @@ function saveSettings(cfg) {
 
     <ConfirmDialog
       v-if="removing"
-      :title="'移除《' + removing.title + '》'"
+      :title="'移除' + removing.title"
       message="书籍会保留在回收站，可随时恢复。"
       :actions="[
         { value: 'local', label: '仅从此设备移除' },
@@ -471,11 +501,15 @@ function saveSettings(cfg) {
       class="fixed bottom-12 left-1/2 z-50 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 rounded-xl bg-zinc-900 p-3 text-sm text-white shadow-xl"
     >
       <div v-if="notice" class="flex items-center gap-3">
-        <span class="flex-1">{{ notice.message }}</span
-        ><button class="shrink-0 underline" @click="notice = null">关闭</button>
+        <span class="flex-1">{{ notice.message }}</span><button
+          class="shrink-0 underline"
+          @click="notice = null"
+        >
+          关闭
+        </button>
       </div>
       <div v-else class="flex items-center gap-3">
-        <span class="flex-1">已移除《{{ lastRemoved.title }}》</span
+        <span class="flex-1">已移除{{ lastRemoved.title }}</span
         ><button class="underline" @click="undoRemove">撤销</button
         ><button aria-label="关闭提示" @click="lastRemoved = null">✕</button>
       </div>
@@ -499,7 +533,9 @@ function saveSettings(cfg) {
         aria-label="稍后更新"
         :disabled="apkDownloading"
         @click="apkUpdate = null"
-      >✕</button>
+      >
+        ✕
+      </button>
     </div>
     <div
       v-if="updateReady"

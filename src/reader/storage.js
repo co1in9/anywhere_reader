@@ -13,6 +13,9 @@ const DEFAULT_PREFS = {
   font: 'system',
   fontSize: 100, // percent
   lineHeight: 1.7, // unitless multiplier
+  margin: 8,
+  paragraph: 0,
+  gesture: 'classic',
   layout: 'double' // 'double' (spread when wide enough) | 'single'
 }
 
@@ -46,6 +49,9 @@ function writeJSON(key, value) {
 export function loadPrefs() {
   const saved = { ...DEFAULT_PREFS, ...readJSON(PREFS_KEY, {}) }
   return {
+    margin: Number.isFinite(saved.margin) ? Math.min(40, Math.max(0, saved.margin)) : 8,
+    paragraph: Number.isFinite(saved.paragraph) ? Math.min(2, Math.max(0, saved.paragraph)) : 0,
+    gesture: ['classic','left','single','swipe'].includes(saved.gesture) ? saved.gesture : 'classic',
     theme: ['light', 'sepia', 'dark', 'eink'].includes(saved.theme) ? saved.theme : DEFAULT_PREFS.theme,
     font: ['system', 'pingfang', 'songti', 'heiti', 'kaiti'].includes(saved.font) ? saved.font : DEFAULT_PREFS.font,
     layout: ['single', 'double'].includes(saved.layout) ? saved.layout : DEFAULT_PREFS.layout,
@@ -96,9 +102,11 @@ export function saveWebDAVConfig(cfg) {
   return writeJSON(WEBDAV_KEY, { ...DEFAULT_WEBDAV, ...cfg })
 }
 
-export function setReadingStatus(bookId, status) {
+export function setReadingStatus(ids, status) {
   const map = loadAllProgress()
-  map[bookId] = { ...map[bookId], status, updatedAt: Date.now() }
+  for (const id of Array.isArray(ids) ? ids : [ids]) {
+    map[id] = { ...map[id], status, updatedAt: Math.max(Date.now(), (map[id]?.updatedAt || 0) + 1) }
+  }
   return saveAllProgress(map)
 }
 export function loadBookmarks(bookId) {

@@ -9,6 +9,18 @@ import {
 } from './storage.js'
 import { mergeProgress } from './sync.js'
 
+export async function exportBooks(ids) {
+  const { default: JSZip } = await import('jszip')
+  const zip = new JSZip()
+  for (const [i, id] of ids.entries()) {
+    const record = await getBook(id)
+    if (!record?.blob || record.removedAt) throw new Error('书籍已移除或文件缺失')
+    const title = (record.title || '书籍').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60)
+    zip.file(`${i + 1}-${title}.epub`, await record.blob.arrayBuffer())
+  }
+  return zip.generateAsync({ type: 'blob', compression: 'STORE' })
+}
+
 export async function exportBackup(onStatus = () => {}) {
   const { default: JSZip } = await import('jszip')
   const zip = new JSZip()

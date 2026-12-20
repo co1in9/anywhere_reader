@@ -90,17 +90,19 @@ export async function putBook(record) {
   })
   return record
 }
-export async function updateBookMeta(id, patch) {
+export async function updateBookMeta(ids, patch) {
   return transaction(['metadata'], 'readwrite', (tx) => {
     const store = tx.objectStore('metadata')
-    const req = store.get(id)
-    req.onsuccess = () => {
-      if (req.result)
-        store.put({
-          ...req.result,
-          ...(typeof patch === 'function' ? patch(req.result) : patch),
-          id
-        })
+    for (const id of Array.isArray(ids) ? ids : [ids]) {
+      const req = store.get(id)
+      req.onsuccess = () => {
+        if (req.result)
+          store.put({
+            ...req.result,
+            ...(typeof patch === 'function' ? patch(req.result) : patch),
+            id
+          })
+      }
     }
   })
 }

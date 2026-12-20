@@ -2,7 +2,8 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
 
 const volumeKeys =
-  Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('VolumeKeys')
+  Capacitor.getPlatform() === 'android' &&
+  Capacitor.isPluginAvailable('VolumeKeys')
     ? registerPlugin('VolumeKeys')
     : null
 </script>
@@ -22,7 +23,7 @@ import ePub from 'epubjs'
 import ConfirmDialog from './ConfirmDialog.vue'
 import OfflineSyncButton from './OfflineSyncButton.vue'
 import { getLocations, putLocations } from '../reader/db.js'
-import { notify, errorText } from '../reader/feedback.js'
+import { notify, errorText, pulse } from '../reader/feedback.js'
 import { THEMES, THEME_KEYS } from '../reader/themes.js'
 import {
   FONTS,
@@ -62,14 +63,43 @@ const meta = reactive({
   author: props.book.author || ''
 })
 const toc = ref([])
-const mobile = ref(window.matchMedia('(max-width: 639px)').matches)
+const media = window.matchMedia(
+  '(max-width: 639px), (pointer: coarse) and (max-width: 1024px)'
+)
+const mobile = ref(media.matches)
 const tocOpen = ref(!mobile.value)
-const toolbarVisible = ref(true)
-const bookmarkOpen = ref(false)
+const toolbarVisible = ref(!mobile.value)
+const tab = ref('目录')
+const tabs = ['目录', '书签', '搜索']
+const expanded = ref(false)
+const bookmarkOpen = computed(() => tab.value === '书签')
+const searchOpen = computed(() => tab.value === '搜索')
+const resultsEl = ref(null)
+const lastQuery = ref('')
+function highlight(text) {
+  const start = text.toLowerCase().indexOf(lastQuery.value.toLowerCase())
+  if (start < 0) return [text]
+  const end = start + lastQuery.value.length
+  return [text.slice(0, start), text.slice(start, end), text.slice(end)]
+}
+const collapsed = ref(new Set())
+const hiddenRows = computed(() => {
+  const hidden = new Set()
+  let depth = Infinity
+  toc.value.forEach((item, i) => {
+    if (item.depth > depth) hidden.add(i)
+    else depth = collapsed.value.has(i) ? item.depth : Infinity
+  })
+  return hidden
+})
+function locate() {
+  collapsed.value.clear()
+  nextTick(scrollActiveIntoView)
+}
 const bookmarks = ref(loadBookmarks(props.book.id))
 const jumpBack = ref('')
 const externalLink = ref('')
-const searchOpen = ref(false)
+
 const searchQuery = ref('')
 const searchResults = ref([])
 const searching = ref(false)
@@ -81,9 +111,10 @@ const savedState = ref('等待保存')
 let lastSavedCfi = ''
 let reflowQueue = Promise.resolve()
 const INDEX_VERSION = 'epubjs-0.3.93-1650-v1'
-const media = window.matchMedia('(max-width: 639px)')
+
 function onViewport(e) {
   mobile.value = e.matches
+  closePanels()
   tocOpen.value = !e.matches
 }
 function addBookmark() {
@@ -98,7 +129,10 @@ function addBookmark() {
       addedAt: Date.now()
     }
   ]
-  if (saveBookmarks(bookKey.value, entries)) bookmarks.value = entries
+  if (saveBookmarks(bookKey.value, entries)) {
+    bookmarks.value = entries
+    pulse()
+  }
 }
 function removeBookmark(cfi) {
   const entries = bookmarks.value.filter((b) => b.cfi !== cfi)
@@ -108,6 +142,8 @@ async function searchBook() {
   const query = searchQuery.value.trim()
   const b = book.value
   const token = ++searchSession
+  lastQuery.value = query
+  if (resultsEl.value) resultsEl.value.scrollTop = 0
   searchResults.value = []
   if (!query || !b) return
   searching.value = true
@@ -154,47 +190,66 @@ function onTouchEnd(e) {
   const dx = end.clientX - start.x
   const dy = end.clientY - start.y
   if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.8) {
-    dx < 0 ? next() : prev()
+    turn(dx < 0 !== (prefs.gesture === 'left'))
     lastSwipeAt = Date.now()
+  } else if (
+    e.target === viewer.value?.parentElement &&
+    Math.hypot(dx, dy) < 10 &&
+    e.cancelable
+  ) {
+    // At the viewport edge WebView may omit the compatibility click.
+    e.preventDefault()
+    tapPage(end.clientX)
   }
+}
+function turn(forward) {
+  if (mobile.value) toolbarVisible.value = false
+  forward ? next() : prev()
 }
 function onContentClick(e) {
   if (Date.now() - lastSwipeAt < 400) return
-  if (
-    settingsOpen.value ||
-    bookmarkOpen.value ||
-    searchOpen.value ||
-    (tocOpen.value && mobile.value)
-  )
-    return
+  if (settingsOpen.value || (tocOpen.value && mobile.value)) return
   if (
     e.target.closest?.('a,button,input,textarea,select') ||
     e.view?.getSelection?.()?.toString()
   )
     return
-  const width = e.view?.innerWidth || viewer.value?.clientWidth
-  if (e.clientX > width * 0.25 && e.clientX < width * 0.75)
+  // A chapter iframe spans many pages. Convert its local coordinates to the visible page.
+  const x =
+    e.clientX +
+    (e.target.ownerDocument.defaultView?.frameElement?.getBoundingClientRect()
+      .left ?? 0)
+  tapPage(x)
+}
+function tapPage(x) {
+  const rect = viewer.value.parentElement.getBoundingClientRect()
+  const fraction = (x - rect.left) / rect.width
+  if ((fraction >= 0.3 && fraction <= 0.7) || prefs.gesture === 'swipe')
     toolbarVisible.value = !toolbarVisible.value
+  else
+    turn(
+      prefs.gesture === 'single' ||
+        fraction > 0.7 !== (prefs.gesture === 'left')
+    )
 }
-function toggleSearch() {
-  searchOpen.value = !searchOpen.value
-  bookmarkOpen.value = false
-  toolbarVisible.value = true
-}
-function toggleBookmarks() {
-  bookmarkOpen.value = !bookmarkOpen.value
-  searchOpen.value = false
-  toolbarVisible.value = true
+function openPanel(name) {
+  tab.value = name
+  tocOpen.value = true
+  if (name === '目录') locate()
 }
 function closePanels() {
-  bookmarkOpen.value = false
-  searchOpen.value = false
-  searchSession++
+  tocOpen.value = false
+  tab.value = '目录'
+  expanded.value = false
 }
 async function returnToPosition() {
   const cfi = jumpBack.value
   jumpBack.value = ''
-  try { await rendition.value.display(cfi) } catch (e) { notify(errorText(e)) }
+  try {
+    await rendition.value.display(cfi)
+  } catch (e) {
+    notify(errorText(e))
+  }
 }
 function openExternal() {
   window.open(externalLink.value, '_blank', 'noopener,noreferrer')
@@ -224,17 +279,40 @@ function isolateContent(doc) {
   if (!head) return
   const policy = doc.createElement('meta')
   policy.setAttribute('http-equiv', 'Content-Security-Policy')
-  policy.setAttribute('content',
-    "default-src 'none'; img-src 'self' blob: data:; style-src 'self' blob: data: 'unsafe-inline'; font-src 'self' blob: data:; media-src blob: data:; script-src 'none'; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'")
+  policy.setAttribute(
+    'content',
+    "default-src 'none'; img-src 'self' blob: data:; style-src 'self' blob: data: 'unsafe-inline'; font-src 'self' blob: data:; media-src blob: data:; script-src 'none'; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'"
+  )
   head.prepend(policy)
-
 }
 
 const settingsOpen = ref(false)
+let dragY = 0
+function endDrag(e) {
+  const dy = e.changedTouches[0].clientY - dragY
+  if (dy > 50) back()
+  else if (dy < -50 && !settingsOpen.value) expanded.value = true
+}
+function setSpacing(key, value) {
+  prefs[key] = Number(value)
+  persistPrefs()
+  // Horizontal inset resizes the viewer; ResizeObserver handles that reflow.
+  if (key === 'paragraph') reflow(applyContentCss)
+}
 const loading = ref(true)
 const errorMsg = ref('')
 
 const progress = ref(0) // 0..100
+const preview = ref(null)
+const previewChapter = computed(() => {
+  if (preview.value === null || !locationsReady.value) return ''
+  const cfi = book.value.locations.cfiFromPercentage(preview.value / 100)
+  return findChapter(book.value.spine.get(cfi)?.href)
+})
+function jumpToPercentage(value) {
+  preview.value = null
+  goTo(book.value.locations.cfiFromPercentage(Number(value) / 100))
+}
 const currentChapter = ref('')
 const currentHref = ref('')
 const tocEl = ref(null)
@@ -256,13 +334,7 @@ function spreadMode() {
 }
 
 function persistPrefs() {
-  savePrefs({
-    theme: prefs.theme,
-    font: prefs.font,
-    fontSize: prefs.fontSize,
-    lineHeight: prefs.lineHeight,
-    layout: prefs.layout
-  })
+  savePrefs({ ...prefs })
 }
 
 function registerThemes() {
@@ -271,8 +343,7 @@ function registerThemes() {
   for (const key of THEME_KEYS) {
     r.themes.register(key, {
       body: {
-        ...THEMES[key].content.body,
-        padding: '0 8px !important'
+        ...THEMES[key].content.body
       },
       a: THEMES[key].content.a,
       '::selection': { background: 'rgba(124,58,237,0.25)' }
@@ -285,7 +356,10 @@ function registerThemes() {
 // iframe (which also carries the @font-face rules for bundled fonts).
 function contentCss() {
   const rules = [
-    'html, body { touch-action: pan-x pan-y !important; }',
+    'html, body { touch-action: pan-y !important; }',
+    ...(prefs.paragraph
+      ? [`body p { margin-block: ${prefs.paragraph}em !important; }`]
+      : []),
     `body, body p, body div, body li, body blockquote { line-height: ${prefs.lineHeight} !important; }`
   ]
   if (prefs.font !== 'system') {
@@ -409,9 +483,10 @@ async function goTo(href) {
     const original = r.currentLocation()?.start?.cfi
     await r.display(href)
     jumpBack.value = original || ''
-    if (mobile.value) tocOpen.value = false
-    bookmarkOpen.value = false
-    searchOpen.value = false
+    if (mobile.value) {
+      closePanels()
+      toolbarVisible.value = false
+    }
   } catch (e) {
     notify('跳转失败：' + errorText(e))
   }
@@ -468,7 +543,7 @@ function back() {
   if (externalLink.value) externalLink.value = ''
   else if (settingsOpen.value) settingsOpen.value = false
   else if (bookmarkOpen.value || searchOpen.value) closePanels()
-  else if (tocOpen.value && mobile.value) tocOpen.value = false
+  else if (tocOpen.value && mobile.value) closePanels()
   else return false
   return true
 }
@@ -476,10 +551,7 @@ defineExpose({ back, checkpointProgress })
 
 function onKeydown(e) {
   if (e.key === 'Escape') {
-    tocOpen.value = false
-    settingsOpen.value = false
-    bookmarkOpen.value = false
-    searchOpen.value = false
+    if (!back()) closePanels()
     toolbarVisible.value = true
     return
   }
@@ -666,10 +738,14 @@ function checkpointProgress() {
   // Cloud sync can update storage while this reader is still on an old page.
   if (!cfi || cfi === lastSavedCfi) return
   // epub.js can locate a fixed-layout page before it reveals the iframe.
-  const shown = r.getContents().some((contents) =>
-    contents.sectionIndex === location.start.index &&
-    contents.document.defaultView?.frameElement?.style.visibility === 'visible'
-  )
+  const shown = r
+    .getContents()
+    .some(
+      (contents) =>
+        contents.sectionIndex === location.start.index &&
+        contents.document.defaultView?.frameElement?.style.visibility ===
+          'visible'
+    )
   if (!shown) return
   const id = bookKey.value
   updateProgress(location)
@@ -711,7 +787,7 @@ function scrollActiveIntoView() {
 }
 
 watch([activeIndex, tocOpen], () => {
-  if (tocOpen.value) nextTick(scrollActiveIntoView)
+  if (tocOpen.value && tab.value === '目录') nextTick(scrollActiveIntoView)
 })
 
 onMounted(() => {
@@ -760,11 +836,11 @@ watch(
 
 <template>
   <div
-    class="safe-x flex h-full touch-pan-x touch-pan-y flex-col"
+    class="safe-x reader-immersive relative flex h-full flex-col"
     :class="[
       theme.app,
       prefs.theme === 'eink' ? 'eink-mode' : '',
-      toolbarVisible ? '' : 'reader-immersive'
+      mobile ? 'mobile-reader' : ''
     ]"
   >
     <ConfirmDialog
@@ -775,363 +851,377 @@ watch(
       @close="externalLink = ''"
       @choose="openExternal"
     />
-    <!-- Top bar -->
     <header
       v-show="toolbarVisible"
-      class="reader-header flex items-center gap-2 border-b px-3 py-2"
+      class="reader-header safe-x flex items-center gap-2 border-b py-1"
       :class="[theme.border, theme.surface]"
     >
       <button
-        class="rounded-lg p-2 transition-colors"
-        :class="theme.hover"
-        title="目录"
-        aria-label="目录"
-        :aria-expanded="tocOpen"
-        @click="tocOpen = !tocOpen"
+        title="关闭书籍"
+        aria-label="返回书架"
+        class="text-3xl"
+        @click="emit('close')"
       >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          class="h-5 w-5"
-        >
-          <line x1="3" y1="6" x2="21" y2="6" />
-          <line x1="3" y1="12" x2="21" y2="12" />
-          <line x1="3" y1="18" x2="21" y2="18" />
-        </svg>
+        ‹
       </button>
-
-      <div class="min-w-0 flex-1 px-1">
-        <p class="truncate text-sm font-semibold leading-tight">
-          {{ meta.title }}
-        </p>
-        <p
-          v-if="currentChapter"
-          class="truncate text-xs leading-tight"
-          :class="theme.muted"
-        >
+      <button
+        v-if="!mobile"
+        @click="tocOpen && tab === '目录' ? closePanels() : openPanel('目录')"
+      >
+        目录
+      </button>
+      <div class="min-w-0 flex-1">
+        <p class="truncate text-sm font-semibold">{{ meta.title }}</p>
+        <p class="truncate text-xs" :class="theme.muted">
           {{ currentChapter }}
         </p>
       </div>
-
-      <div class="relative">
-        <div
-          v-if="settingsOpen"
-          class="fixed inset-0 z-40"
-          aria-hidden="true"
-          @click="settingsOpen = false"
-        ></div>
+      <div
+        role="status"
+        class="flex items-center gap-1 pr-2 text-[11px]"
+        :class="theme.muted"
+      >
+        <span :class="{ 'sr-only': mobile && savedState === '本地已保存' }">{{
+          savedState
+        }}</span>
+        <OfflineSyncButton
+          :connection="connection"
+          :busy="sync.running"
+          @recover="emit('recover-sync')"
+        />
         <button
-          class="rounded-lg p-2 transition-colors"
-          :class="[theme.hover, { 'relative z-50': settingsOpen }]"
-          title="阅读设置"
-          aria-label="阅读设置"
-          :aria-expanded="settingsOpen"
-          @click="settingsOpen = !settingsOpen"
+          v-if="connection.status === 'online' && sync.error"
+          class="text-red-500"
+          :title="sync.error"
+          :disabled="sync.running"
+          @click="emit('sync')"
         >
-          <svg
-            aria-hidden="true"
-            xmlns="http://www.w3.org/2000/svg"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            class="h-5 w-5"
-          >
-            <path d="M5 3v5m0 4v9M12 3v10m0 4v4M19 3v2m0 4v12M2 8h6m1 9h6m1-12h6" />
-          </svg>
+          同步重试
         </button>
-
-        <div
-          v-if="settingsOpen"
-          class="absolute right-0 top-12 z-50 w-60 rounded-xl border p-4 shadow-xl"
-          :class="[theme.border, theme.surface]"
-        >
-          <p
-            class="mb-2 text-xs font-semibold uppercase tracking-wide"
-            :class="theme.muted"
-          >
-            主题
-          </p>
-          <div class="mb-4 flex gap-2">
-            <button
-              v-for="key in THEME_KEYS"
-              :key="key"
-              class="flex-1 whitespace-nowrap rounded-lg border px-1 py-1.5 text-sm transition-colors"
-              :class="
-                prefs.theme === key
-                  ? 'border-violet-500 ' + theme.active
-                  : theme.border + ' ' + theme.hover
-              "
-              @click="setTheme(key)"
-            >
-              {{ THEMES[key].label }}
-            </button>
-          </div>
-
-          <p
-            class="mb-2 text-xs font-semibold uppercase tracking-wide"
-            :class="theme.muted"
-          >
-            字体
-          </p>
-          <div class="mb-4 grid grid-cols-2 gap-2">
-            <button
-              v-for="key in FONT_KEYS"
-              :key="key"
-              class="rounded-lg border px-2 py-1.5 text-sm transition-colors"
-              :class="
-                prefs.font === key
-                  ? 'border-violet-500 ' + theme.active
-                  : theme.border + ' ' + theme.hover
-              "
-              :style="{ fontFamily: FONTS[key].family }"
-              @click="setFont(key)"
-            >
-              {{ FONTS[key].label }}
-            </button>
-          </div>
-
-          <p
-            class="mb-2 text-xs font-semibold uppercase tracking-wide"
-            :class="theme.muted"
-          >
-            布局
-          </p>
-          <div class="mb-4 flex gap-2">
-            <button
-              v-for="item in LAYOUTS"
-              :key="item.key"
-              class="flex-1 rounded-lg border px-2 py-1.5 text-sm transition-colors"
-              :class="
-                prefs.layout === item.key
-                  ? 'border-violet-500 ' + theme.active
-                  : theme.border + ' ' + theme.hover
-              "
-              @click="setLayout(item.key)"
-            >
-              {{ item.label }}
-            </button>
-          </div>
-
-          <p
-            class="mb-2 text-xs font-semibold uppercase tracking-wide"
-            :class="theme.muted"
-          >
-            字号
-          </p>
-          <div class="mb-4 flex items-center gap-2">
-            <button
-              class="flex-1 rounded-lg border py-1.5 text-lg transition-colors"
-              :class="[theme.border, theme.hover]"
-              @click="changeFont(-10)"
-            >
-              A−
-            </button>
-            <span class="w-14 text-center text-sm tabular-nums"
-              >{{ prefs.fontSize }}%</span
-            >
-            <button
-              class="flex-1 rounded-lg border py-1.5 text-lg transition-colors"
-              :class="[theme.border, theme.hover]"
-              @click="changeFont(10)"
-            >
-              A+
-            </button>
-          </div>
-
-          <p
-            class="mb-2 text-xs font-semibold uppercase tracking-wide"
-            :class="theme.muted"
-          >
-            行距
-          </p>
-          <div class="flex items-center gap-2">
-            <button
-              class="flex-1 rounded-lg border py-1.5 text-lg transition-colors"
-              :class="[theme.border, theme.hover]"
-              @click="changeLineHeight(-0.1)"
-            >
-              −
-            </button>
-            <span class="w-14 text-center text-sm tabular-nums">{{
-              prefs.lineHeight.toFixed(1)
-            }}</span>
-            <button
-              class="flex-1 rounded-lg border py-1.5 text-lg transition-colors"
-              :class="[theme.border, theme.hover]"
-              @click="changeLineHeight(0.1)"
-            >
-              +
-            </button>
-          </div>
-        </div>
       </div>
-
-      <button
-        class="rounded-lg px-2 py-2 text-xs"
-        :class="theme.hover"
-        @click="toggleSearch"
-      >
-        搜索
-      </button>
-      <button
-        class="rounded-lg px-2 py-2 text-xs"
-        :class="theme.hover"
-        @click="toggleBookmarks"
-      >
-        书签
-      </button>
-      <button
-        class="rounded-lg p-2 transition-colors"
-        :class="theme.hover"
-        title="关闭书籍"
-        @click="emit('close')"
-      >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          class="h-5 w-5"
-        >
-          <line x1="18" y1="6" x2="6" y2="18" />
-          <line x1="6" y1="6" x2="18" y2="18" />
-        </svg>
-      </button>
     </header>
-
-    <div
-      v-if="connection.status === 'online' && sync.error"
-      role="status"
-      class="flex items-center gap-2 bg-red-50 px-3 py-2 text-xs text-red-700"
-    >
-      <span class="flex-1">{{ sync.error }}</span
-      ><button :disabled="sync.running" class="underline" @click="emit('sync')">
-        重试
-      </button>
-    </div>
-    <section
-      v-if="bookmarkOpen || searchOpen"
-      class="absolute right-3 top-14 z-40 max-h-[70dvh] w-[calc(100%-1.5rem)] max-w-sm overflow-auto rounded-xl border p-4 shadow-xl"
-      :class="[theme.surface, theme.border]"
-    >
-      <template v-if="bookmarkOpen"
-        ><div class="flex items-center justify-between">
-          <h2 class="font-semibold">书签</h2>
-          <button class="rounded border px-2 py-1 text-xs" @click="addBookmark">
-            添加当前位置
+    <template v-if="settingsOpen">
+      <button
+        aria-label="收起设置"
+        class="fixed inset-0 z-40 bg-black/10"
+        @click="settingsOpen = false"
+      ></button>
+      <section
+        role="dialog"
+        aria-label="排版设置"
+        class="reader-sheet fixed z-50 overflow-auto overscroll-contain border px-4 pb-4 shadow-xl"
+        :class="[theme.border, theme.surface]"
+      >
+        <div
+          class="sticky top-0 z-10 flex items-center justify-between touch-none"
+          :class="theme.surface"
+          @touchstart="dragY = $event.touches[0].clientY"
+          @touchend="endDrag"
+        >
+          <strong>阅读设置</strong
+          ><span class="h-1 w-10 rounded-full bg-current opacity-30"></span>
+          <button aria-label="关闭阅读设置" @click="settingsOpen = false">
+            完成
           </button>
         </div>
-        <p v-if="!bookmarks.length" class="mt-3 text-sm">暂无书签</p>
-        <div
-          v-for="entry in bookmarks"
-          :key="entry.cfi"
-          class="mt-2 flex gap-2"
-        >
-          <button
-            class="min-w-0 flex-1 truncate text-left text-sm"
-            @click="goTo(entry.cfi)"
-          >
-            {{ entry.label }} · {{ entry.percentage }}%</button
-          ><button
-            class="text-xs"
-            :aria-label="'删除书签 ' + entry.label"
-            @click="removeBookmark(entry.cfi)"
-          >
-            删除
-          </button>
-        </div></template
-      >
-      <template v-else
-        ><form class="flex gap-2" @submit.prevent="searchBook">
-          <input
-            v-model="searchQuery"
-            aria-label="搜索书内文字"
-            placeholder="搜索书内文字"
-            class="min-w-0 flex-1 rounded border p-2 text-sm"
-            :class="theme.surface"
-          /><button :disabled="searching" class="rounded border p-2 text-sm">
-            {{ searching ? '搜索中…' : '搜索' }}
-          </button>
-        </form>
-        <p class="mt-2 text-xs">最多显示 100 条结果</p>
-        <button
-          v-for="result in searchResults"
-          :key="result.cfi"
-          class="mt-2 block w-full border-b p-2 text-left text-sm"
-          :class="theme.border"
-          @click="goTo(result.cfi)"
-        >
-          {{ result.excerpt }}
-        </button>
         <p
-          v-if="!searching && searchQuery && !searchResults.length"
-          class="mt-2 text-sm"
+          class="mb-2 text-xs font-semibold uppercase tracking-wide"
+          :class="theme.muted"
         >
-          暂无结果
-        </p></template
-      >
-      <button
-        class="mt-3 text-xs underline"
-        @click="closePanels"
-      >
-        关闭
-      </button>
-    </section>
-    <!-- Body -->
+          字号
+        </p>
+        <div class="mb-4 flex items-center gap-2">
+          <button
+            class="flex-1 rounded-lg border py-1.5 text-lg transition-colors"
+            :class="[theme.border, theme.hover]"
+            @click="changeFont(-10)"
+          >
+            A−
+          </button>
+          <span class="w-14 text-center text-sm tabular-nums"
+            >{{ prefs.fontSize }}%</span
+          >
+          <button
+            class="flex-1 rounded-lg border py-1.5 text-lg transition-colors"
+            :class="[theme.border, theme.hover]"
+            @click="changeFont(10)"
+          >
+            A+
+          </button>
+        </div>
+
+        <p
+          class="mb-2 text-xs font-semibold uppercase tracking-wide"
+          :class="theme.muted"
+        >
+          行距
+        </p>
+        <div class="mb-4 flex items-center gap-2">
+          <button
+            class="flex-1 rounded-lg border py-1.5 text-lg transition-colors"
+            :class="[theme.border, theme.hover]"
+            @click="changeLineHeight(-0.1)"
+          >
+            −
+          </button>
+          <span class="w-14 text-center text-sm tabular-nums">{{
+            prefs.lineHeight.toFixed(1)
+          }}</span>
+          <button
+            class="flex-1 rounded-lg border py-1.5 text-lg transition-colors"
+            :class="[theme.border, theme.hover]"
+            @click="changeLineHeight(0.1)"
+          >
+            +
+          </button>
+        </div>
+        <p
+          class="mb-2 text-xs font-semibold uppercase tracking-wide"
+          :class="theme.muted"
+        >
+          主题
+        </p>
+        <div class="mb-4 flex gap-2">
+          <button
+            v-for="key in THEME_KEYS"
+            :key="key"
+            class="flex-1 whitespace-nowrap rounded-lg border px-1 py-1.5 text-sm transition-colors"
+            :class="
+              prefs.theme === key
+                ? 'border-violet-500 ' + theme.active
+                : theme.border + ' ' + theme.hover
+            "
+            @click="setTheme(key)"
+          >
+            {{ THEMES[key].label }}
+          </button>
+        </div>
+
+        <p
+          class="mb-2 text-xs font-semibold uppercase tracking-wide"
+          :class="theme.muted"
+        >
+          字体
+        </p>
+        <div class="mb-4 grid grid-cols-2 gap-2">
+          <button
+            v-for="key in FONT_KEYS"
+            :key="key"
+            class="rounded-lg border px-2 py-1.5 text-sm transition-colors"
+            :class="
+              prefs.font === key
+                ? 'border-violet-500 ' + theme.active
+                : theme.border + ' ' + theme.hover
+            "
+            :style="{ fontFamily: FONTS[key].family }"
+            @click="setFont(key)"
+          >
+            {{ FONTS[key].label }}
+          </button>
+        </div>
+
+        <p
+          class="mb-2 text-xs font-semibold uppercase tracking-wide"
+          :class="theme.muted"
+        >
+          布局
+        </p>
+        <div class="mb-4 flex gap-2">
+          <button
+            v-for="item in LAYOUTS"
+            :key="item.key"
+            class="flex-1 rounded-lg border px-2 py-1.5 text-sm transition-colors"
+            :class="
+              prefs.layout === item.key
+                ? 'border-violet-500 ' + theme.active
+                : theme.border + ' ' + theme.hover
+            "
+            @click="setLayout(item.key)"
+          >
+            {{ item.label }}
+          </button>
+        </div>
+
+        <label class="flex items-center justify-between text-sm"
+          >翻页模式
+          <select
+            v-model="prefs.gesture"
+            aria-label="翻页模式"
+            :class="theme.surface"
+            @change="persistPrefs"
+          >
+            <option value="classic">经典 · 右侧下一页</option>
+            <option value="single">单手 · 两侧下一页</option>
+            <option value="left">左手 · 左侧下一页</option>
+            <option value="swipe">仅滑动翻页</option>
+          </select>
+        </label>
+        <label class="mt-4 flex items-center gap-3 text-sm"
+          >页边距<input
+            class="min-w-0 flex-1"
+            type="range"
+            min="0"
+            max="40"
+            step="2"
+            :value="prefs.margin"
+            @change="setSpacing('margin', $event.target.value)"
+          />{{ prefs.margin }}px</label
+        >
+        <label class="mt-2 flex items-center gap-3 text-sm"
+          >段间距<input
+            class="min-w-0 flex-1"
+            type="range"
+            min="0"
+            max="2"
+            step="0.1"
+            :value="prefs.paragraph"
+            @change="setSpacing('paragraph', $event.target.value)"
+          />{{ prefs.paragraph ? prefs.paragraph + 'em' : '原书' }}</label
+        >
+      </section>
+    </template>
     <div class="relative flex min-h-0 flex-1">
       <button
         v-if="mobile && tocOpen"
-        class="absolute inset-0 z-30 bg-black/30"
-        aria-label="关闭目录"
-        @click="tocOpen = false"
+        class="fixed inset-0 z-40 bg-black/30"
+        aria-label="收起导航"
+        @click="closePanels"
       ></button>
-      <!-- TOC sidebar -->
       <aside
         v-show="tocOpen"
-        ref="tocEl"
-        class="toc-scroll w-64 shrink-0 overflow-y-auto border-r"
-        :style="
-          mobile
-            ? {
-                position: 'absolute',
-                inset: '0 auto 0 0',
-                zIndex: 35,
-                maxWidth: '85%'
-              }
-            : {}
-        "
-        :class="[theme.border, theme.surface]"
+        class="flex min-h-0 w-64 shrink-0 flex-col border-r"
+        :class="[
+          theme.border,
+          theme.surface,
+          { 'reader-sheet fixed z-50': mobile, expanded: expanded }
+        ]"
       >
-        <p
-          class="px-4 py-3 text-xs font-semibold uppercase tracking-wide"
-          :class="theme.muted"
+        <div
+          v-if="mobile"
+          class="flex h-7 shrink-0 touch-none items-center justify-center"
+          @touchstart="dragY = $event.touches[0].clientY"
+          @touchend="endDrag"
         >
-          目录
-        </p>
-        <nav class="pb-6">
+          <span class="h-1 w-10 rounded-full bg-current opacity-30"></span>
+        </div>
+        <div class="flex shrink-0 items-center gap-1 p-1 text-sm">
           <button
-            v-for="(item, i) in toc"
-            :key="i"
-            :ref="(el) => (tocItemEls[i] = el)"
-            class="block w-full truncate px-4 py-2 text-left text-sm transition-colors"
-            :class="[theme.hover, activeIndex === i ? theme.active : '']"
-            :style="{ paddingLeft: 16 + item.depth * 14 + 'px' }"
-            :title="item.label"
-            @click="goTo(item.href)"
+            v-for="name in tabs"
+            :key="name"
+            class="flex-1 rounded-lg"
+            :class="tab === name ? theme.active : theme.hover"
+            :aria-label="'切换至' + name"
+            :aria-pressed="tab === name"
+            @click="openPanel(name)"
           >
-            {{ item.label || '—' }}
+            {{ name }}
           </button>
+          <button aria-label="关闭导航" @click="closePanels">✕</button>
+        </div>
+        <div v-show="bookmarkOpen" class="overflow-auto px-3 pb-4">
+          <div class="flex items-center justify-between">
+            <h2 class="font-semibold">书签</h2>
+            <button
+              class="rounded border px-2 py-1 text-xs"
+              @click="addBookmark"
+            >
+              添加当前位置
+            </button>
+          </div>
+          <p v-if="!bookmarks.length" class="mt-3 text-sm">暂无书签</p>
+          <div
+            v-for="entry in bookmarks"
+            :key="entry.cfi"
+            class="mt-2 flex gap-2"
+          >
+            <button
+              class="min-w-0 flex-1 truncate text-left text-sm"
+              @click="goTo(entry.cfi)"
+            >
+              {{ entry.label }} · {{ entry.percentage }}%</button
+            ><button
+              class="text-xs"
+              :aria-label="'删除书签 ' + entry.label"
+              @click="removeBookmark(entry.cfi)"
+            >
+              删除
+            </button>
+          </div>
+        </div>
+        <div
+          v-show="searchOpen"
+          ref="resultsEl"
+          class="overflow-auto px-3 pb-4"
+        >
+          <form class="flex gap-2" @submit.prevent="searchBook">
+            <input
+              v-model="searchQuery"
+              aria-label="搜索书内文字"
+              placeholder="搜索书内文字"
+              class="min-w-0 flex-1 rounded border p-2 text-sm"
+              :class="theme.surface"
+            /><button :disabled="searching" class="rounded border p-2 text-sm">
+              {{ searching ? '搜索中…' : '搜索' }}
+            </button>
+          </form>
+          <p class="mt-2 text-xs">最多显示 100 条结果</p>
+          <button
+            v-for="result in searchResults"
+            :key="result.cfi"
+            class="mt-2 block w-full border-b p-2 text-left text-sm"
+            :class="theme.border"
+            @click="goTo(result.cfi)"
+          >
+            <template v-for="(part, i) in highlight(result.excerpt)" :key="i"
+              ><mark v-if="i === 1">{{ part }}</mark
+              ><template v-else>{{ part }}</template></template
+            >
+          </button>
+          <p
+            v-if="!searching && searchQuery && !searchResults.length"
+            class="mt-2 text-sm"
+          >
+            暂无结果
+          </p>
+        </div>
+
+        <nav
+          v-show="tab === '目录'"
+          ref="tocEl"
+          class="toc-scroll relative overflow-auto pb-6"
+        >
+          <button
+            v-if="activeIndex >= 0"
+            class="w-full text-xs"
+            @click="locate"
+          >
+            定位当前章节
+          </button>
+          <div
+            v-for="(item, i) in toc"
+            v-show="!hiddenRows.has(i)"
+            :key="i"
+            class="flex"
+          >
+            <button
+              v-if="toc[i + 1]?.depth > item.depth"
+              :aria-expanded="!collapsed.has(i)"
+              :aria-label="'展开或折叠 ' + item.label"
+              @click="collapsed.has(i) ? collapsed.delete(i) : collapsed.add(i)"
+            >
+              {{ collapsed.has(i) ? '›' : '⌄' }}
+            </button>
+            <button
+              :ref="(el) => (tocItemEls[i] = el)"
+              class="block w-full truncate px-4 py-2 text-left text-sm transition-colors"
+              :class="[theme.hover, activeIndex === i ? theme.active : '']"
+              :style="{ paddingLeft: 16 + item.depth * 14 + 'px' }"
+              :title="item.label"
+              @click="goTo(item.href)"
+            >
+              {{ item.label || '—' }}
+            </button>
+          </div>
           <p v-if="!toc.length" class="px-4 py-2 text-sm" :class="theme.muted">
             无目录信息
           </p>
@@ -1139,24 +1229,17 @@ watch(
       </aside>
 
       <!-- Reading area -->
-      <main class="relative min-w-0 flex-1">
-        <div ref="viewer" class="absolute inset-0"></div>
-
-        <!-- click zones for prev/next -->
-        <button
-          class="absolute inset-y-0 left-0 z-10 w-[12%] cursor-w-resize bg-transparent"
-          title="上一页"
-          @touchstart="onTouchStart"
-          @touchend="onTouchEnd"
-          @click="prev"
-        ></button>
-        <button
-          class="absolute inset-y-0 right-0 z-10 w-[12%] cursor-e-resize bg-transparent"
-          title="下一页"
-          @touchstart="onTouchStart"
-          @touchend="onTouchEnd"
-          @click="next"
-        ></button>
+      <main
+        class="relative min-w-0 flex-1 touch-pan-y"
+        @click.self="onContentClick"
+        @touchstart.self="onTouchStart"
+        @touchend.self="onTouchEnd"
+      >
+        <div
+          ref="viewer"
+          class="absolute inset-y-0"
+          :style="{ insetInline: prefs.margin + 'px' }"
+        ></div>
 
         <!-- loading / error overlay -->
         <div
@@ -1195,90 +1278,96 @@ watch(
       </main>
     </div>
 
-    <div
-      v-show="toolbarVisible"
-      role="status"
-      class="flex min-h-6 items-center justify-between gap-2 border-t px-4 text-[11px]"
-      :class="[theme.surface, theme.border, theme.muted]"
-    >
-      <div class="flex items-center gap-1.5">
-        <span>{{ savedState }}</span>
-        <OfflineSyncButton
-          :connection="connection"
-          :busy="sync.running"
-          @recover="emit('recover-sync')"
-        />
-      </div>
-      <span v-if="sync.running || sync.message">{{ sync.message }}</span>
-    </div>
-    <!-- Footer / progress -->
     <footer
       v-show="toolbarVisible"
-      class="reader-footer flex items-center gap-3 border-t px-4 py-2 text-xs"
-      :class="[theme.border, theme.surface, theme.muted]"
+      class="reader-footer safe-x relative border-t text-xs"
+      :class="[theme.surface, theme.border]"
     >
-      <button
-        class="rounded p-1 transition-colors"
-        :class="theme.hover"
-        title="上一页"
-        @click="prev"
+      <output
+        v-if="preview !== null"
+        class="absolute bottom-full left-1/2 mb-2 max-w-full -translate-x-1/2 truncate rounded-xl px-4 py-2 shadow"
+        :class="theme.surface"
+        >{{ previewChapter }} · {{ preview }}%</output
       >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          class="h-4 w-4"
+      <div class="flex items-center gap-2 px-3">
+        <button
+          class="rounded p-1 transition-colors"
+          :class="theme.hover"
+          title="上一页"
+          @click="prev"
         >
-          <polyline points="15 18 9 12 15 6" />
-        </svg>
-      </button>
-      <input
-        type="range"
-        min="0"
-        max="100"
-        :value="progress"
-        :disabled="!locationsReady"
-        aria-label="跳转阅读进度"
-        class="min-w-0 flex-1 accent-violet-600"
-        @change="
-          goTo(
-            book.locations.cfiFromPercentage(Number($event.target.value) / 100)
-          )
-        "
-      />
-      <button
-        v-if="jumpBack"
-        class="shrink-0 underline"
-        @click="returnToPosition"
-      >
-        返回
-      </button>
-      <button
-        class="rounded p-1 transition-colors"
-        :class="theme.hover"
-        title="下一页"
-        @click="next"
-      >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          class="h-4 w-4"
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            class="h-4 w-4"
+          >
+            <polyline points="15 18 9 12 15 6" />
+          </svg>
+        </button>
+        <input
+          type="range"
+          min="0"
+          max="100"
+          :value="preview ?? progress"
+          :disabled="!locationsReady"
+          aria-label="跳转阅读进度"
+          class="min-w-0 flex-1 accent-violet-600"
+          @input="preview = Number($event.target.value)"
+          @pointercancel="preview = null"
+          @change="jumpToPercentage($event.target.value)"
+        />
+        <button
+          v-if="jumpBack"
+          class="shrink-0 underline"
+          @click="returnToPosition"
         >
-          <polyline points="9 18 15 12 9 6" />
-        </svg>
-      </button>
-      <span class="w-10 text-right tabular-nums">{{
-        locationsReady ? progress + '%' : '…'
-      }}</span>
+          返回
+        </button>
+        <button
+          class="rounded p-1 transition-colors"
+          :class="theme.hover"
+          title="下一页"
+          @click="next"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            class="h-4 w-4"
+          >
+            <polyline points="9 18 15 12 9 6" />
+          </svg>
+        </button>
+        <span class="w-10 text-right tabular-nums">{{
+          locationsReady ? (preview ?? progress) + '%' : '…'
+        }}</span>
+      </div>
+      <nav class="flex items-center justify-around text-sm">
+        <button
+          v-for="name in tabs"
+          :key="name"
+          :aria-label="name"
+          @click="openPanel(name)"
+        >
+          {{ name }}
+        </button>
+        <button
+          title="阅读设置"
+          aria-label="阅读设置"
+          @click="settingsOpen = true"
+        >
+          Aa 排版
+        </button>
+      </nav>
     </footer>
   </div>
 </template>
